@@ -142,6 +142,34 @@ def _restore_peak_background(path: Path, metadata: dict, saved_peak: np.ndarray)
     return None
 
 
+def moving_clipping_source(path, metadata, frame_at, saved_peak, frames):
+    """Return time-resolved raw evidence when possible, otherwise a conservative map.
+
+    A raw maximum projection cannot tell which frame saturated at a moving ROI;
+    inspecting it along the path can over-exclude, and is labelled accordingly.
+    No inferred background is used in polarization extraction.
+    """
+    payload = next((m for m in metadata if isinstance(m, dict)), {}) if isinstance(metadata, list) else metadata
+    payload = payload or {}
+    output = payload.get('fetch_frames_output', {})
+    subtracted = payload.get('background', {}).get('background_subtracted', output.get('background_subtracted'))
+    first = np.asarray(frame_at(0))
+    scale = 255 if first.dtype == np.uint8 else CAMERA_FULL_SCALE
+    if subtracted is False and first.dtype != np.uint8:
+        return frame_at, None, scale, True, 'Raw camera pixels at each tracked frame'
+    if subtracted is True and first.dtype != np.uint8:
+        restored = _restore_peak_background(Path(path), payload, first)
+        if restored is not None:
+            background = restored-first
+            def raw_at(index):
+                return np.asarray(frame_at(index), dtype=float)+background
+            return raw_at, None, scale, True, 'Exact BG added back per frame for clipping only; zero-clipped pixels are upper bounds'
+    peak, scale, verified, source = brightness_source(Path(path), metadata, saved_peak, frames)
+    if verified:
+        return None, peak, scale, True, source+'; conservative maximum over time along path (may over-exclude)'
+    return None, None, scale, False, source+'; tracked saved pixels checked, raw clipping unknown'
+
+
 def spot_brightness(peak: np.ndarray, bounds, full_scale=CAMERA_FULL_SCALE) -> dict:
     values = []
     for x0, x1, y0, y1 in bounds:

@@ -202,7 +202,7 @@ class ManualRotationApp(BasicVideoPlayer):
 
         cap_row = ttk.Frame(right)
         cap_row.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
-        settings = ttk.LabelFrame(cap_row, text="Magnifier capture settings")
+        settings = ttk.LabelFrame(cap_row, text="Box capture settings")
         settings.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
         ttk.Label(settings, text="Exp (ms)").grid(row=0, column=0, sticky="w")
         ttk.Entry(settings, textvariable=self._live_capture_exp_ms_var, width=7).grid(
@@ -228,12 +228,8 @@ class ManualRotationApp(BasicVideoPlayer):
         ttk.Entry(settings, textvariable=self._live_capture_roi_var, width=7).grid(
             row=2, column=3, sticky="w", padx=(6, 0), pady=(4, 0)
         )
-        self._live_capture_btn = ttk.Button(
-            cap_row,
-            text="Capture stationary from magnifier",
-            command=self._live_capture_stationary_from_magnifier,
-        )
-        self._live_capture_btn.pack(side=tk.TOP, anchor="w")
+        ttk.Label(cap_row, text="For individual spots, use Spot recording in Polarcam.",
+                  wraplength=320).pack(side=tk.TOP, anchor="w")
         ttk.Label(cap_row, textvariable=self._live_capture_status_var, justify=tk.LEFT).pack(
             side=tk.TOP, anchor="w", pady=(4, 0)
         )
@@ -1642,141 +1638,6 @@ class ManualRotationApp(BasicVideoPlayer):
 
         self._live_after_id = self.root.after(50, self._live_tick)
 
-    def _live_capture_stationary_from_magnifier(self) -> None:
-        if self._spotrec_running or self._spotrec_proc is not None:
-            messagebox.showerror("Live capture", "Stop Spot examine recording before capture.")
-            return
-        cfg = self._live_capture_parse_config()
-        if cfg is None:
-            return
-        with self._live_capture_lock:
-            if self._live_capture_running:
-                messagebox.showinfo("Live capture", "A live stationary capture is already running.")
-                return
-            self._live_capture_running = True
-
-        frame = self._live_last_frame
-        if frame is None or getattr(frame, "ndim", 0) != 2:
-            with self._live_capture_lock:
-                self._live_capture_running = False
-            messagebox.showerror("Live capture", "No live frame available for capture.")
-            return
-
-        if self._live_zoom_center is not None:
-            cx = float(self._live_zoom_center[0])
-            cy = float(self._live_zoom_center[1])
-        else:
-            src_h, src_w = frame.shape
-            cx = float(src_w) / 2.0
-            cy = float(src_h) / 2.0
-        center = (float(cx), float(cy))
-        protractor_info = self._protractor_angle_info()
-
-        capture_exp_ms = float(cfg["exp_ms"])
-        capture_gain_analog = float(cfg["gain_analog"])
-        capture_gain_digital = float(cfg["gain_digital"])
-        capture_fps_req = float(cfg["fps_req"])
-        capture_n_frames = int(cfg["n_frames"])
-        capture_duration_s = float(cfg["duration_s"])
-        capture_roi_raw = int(cfg["roi_raw"])
-        prev_live_exp = str(self._live_exp_ms_var.get())
-        prev_live_gain = str(self._live_gain_var.get())
-        prev_stationary_exp = str(self._stationary_capture_max_exp_ms_var.get())
-        prev_stationary_dur = str(self._stationary_capture_max_duration_s_var.get())
-        prev_stationary_fps = str(self._stationary_capture_max_fps_est_var.get())
-
-        self._live_exp_ms_var.set(f"{capture_exp_ms:.3f}")
-        self._live_gain_var.set(f"{capture_gain_analog:.2f}")
-        self._stationary_capture_max_exp_ms_var.set(f"{capture_exp_ms:.3f}")
-        self._stationary_capture_max_duration_s_var.set(f"{capture_duration_s:.3f}")
-        self._stationary_capture_max_fps_est_var.set(f"{capture_fps_req:.1f}")
-
-        self._set_live_capture_busy(True)
-        self._live_capture_status_var.set(
-            "Stopping live feed and recording magnifier with explicit capture settings..."
-        )
-        self._stop_live_feed()
-
-        def _worker() -> None:
-            try:
-                _, pending_dir, _ = self._stationary_dataset_paths()
-                key = self._spot_center_key(center)
-                token = f"{time.strftime('%Y%m%d-%H%M%S')}_{time.time_ns()}"
-                rod_id = f"rod_x{key[0]}_y{key[1]}_{token}"
-                rod_dir = pending_dir / rod_id
-                rod_dir.mkdir(parents=True, exist_ok=True)
-                mode_path = rod_dir / "capture_maxfps_15x15.npy"
-
-                mode_max = self._capture_stationary_mode(
-                    center=center,
-                    out_path=mode_path,
-                    roi_raw=int(capture_roi_raw),
-                    n_frames=int(capture_n_frames),
-                    exp_ms=float(capture_exp_ms),
-                    gain_analog=float(capture_gain_analog),
-                    gain_digital=float(capture_gain_digital),
-                    requested_fps=float(capture_fps_req),
-                    mode_name="maxfps_15x15",
-                    requested_duration_s=float(capture_duration_s),
-                )
-                xy_series_cap = [
-                    (float(v[0]), float(v[1]))
-                    for v in (mode_max.get("xy_series") or [])
-                    if isinstance(v, (list, tuple)) and len(v) >= 2
-                ]
-
-                theta_est = dict(mode_max.get("theta_estimate", {}) or {})
-                rod_meta = {
-                    "rod_id": rod_id,
-                    "created_local": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "capture_type": "stationary_rod_live_single_mode",
-                    "center_px": {"x": float(center[0]), "y": float(center[1])},
-                    "candidate_metrics": None,
-                    "protractor": protractor_info,
-                    "modes": {
-                        "capture_maxfps_15x15_meta": "capture_maxfps_15x15_meta.json",
-                        "capture_maxfps_15x15_summary": {
-                            "actual_fps": mode_max.get("actual", {}).get("fps"),
-                            "frames": mode_max.get("actual", {}).get("frames"),
-                            "duration_s": mode_max.get("actual", {}).get("duration_s"),
-                            "fov_raw_px": mode_max.get("requested", {}).get("fov_raw_px"),
-                            "r_mean": mode_max.get("xy_metrics", {}).get("r_mean"),
-                            "range_x": mode_max.get("xy_metrics", {}).get("range_x"),
-                            "range_y": mode_max.get("xy_metrics", {}).get("range_y"),
-                        },
-                    },
-                    "theta_active_medium": theta_est.get("theta_active_label"),
-                    "theta_active_deg": theta_est.get("theta_active_deg"),
-                    "theta_water_deg": theta_est.get("theta_water_deg"),
-                    "theta_glycerol50_deg": theta_est.get("theta_glycerol50_deg"),
-                }
-                self._write_json_atomic(rod_dir / "meta.json", rod_meta)
-                self._ui_call(self._live_set_captured_xy_freeze, xy_series_cap, center)
-
-                status_lines = [f"Saved to pending: {rod_id}"]
-                if protractor_info is not None:
-                    status_lines.append(
-                        f"angle={float(protractor_info['angle_from_vertical_deg']):+.2f} deg"
-                    )
-                status_txt = "\n".join(status_lines)
-                self._ui_call(self._live_capture_status_var.set, status_txt)
-                self._ui_call(self.bottom_var.set, status_txt)
-                self._ui_call(self._stationary_review_refresh, True)
-            except Exception as e:
-                self._ui_call(self._live_capture_status_var.set, f"Live capture failed: {e}")
-                self._ui_call(messagebox.showerror, "Live capture", str(e))
-            finally:
-                self._ui_call(self._live_exp_ms_var.set, prev_live_exp)
-                self._ui_call(self._live_gain_var.set, prev_live_gain)
-                self._ui_call(self._stationary_capture_max_exp_ms_var.set, prev_stationary_exp)
-                self._ui_call(self._stationary_capture_max_duration_s_var.set, prev_stationary_dur)
-                self._ui_call(self._stationary_capture_max_fps_est_var.set, prev_stationary_fps)
-                self._ui_call(self._start_live_feed)
-                self._ui_call(self._set_live_capture_busy, False)
-                with self._live_capture_lock:
-                    self._live_capture_running = False
-
-        threading.Thread(target=_worker, daemon=True).start()
 
 
 def main() -> None:

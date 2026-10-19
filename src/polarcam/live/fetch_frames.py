@@ -250,6 +250,17 @@ def fetch_frames(
         if preview_path is None:
             return
         try:
+            # A small atomic sidecar exposes camera readbacks while recording.
+            # This is camera FPS, not an estimate from the throttled preview.
+            status_path = preview_path.with_suffix(".json")
+            status_tmp = status_path.with_suffix(".json.tmp")
+            status_tmp.write_text(json.dumps({
+                "actual_fps": actual_fps,
+                "timing": actual_timing,
+                "roi": actual_roi,
+                "count": len(collected),
+            }), encoding="utf-8")
+            status_tmp.replace(status_path)
             tmp = preview_path.with_suffix(preview_path.suffix + ".tmp")
             with tmp.open("wb") as f:
                 np.save(f, frame_native)
@@ -324,11 +335,12 @@ def fetch_frames(
         except Exception:
             return
 
+    connections = []
     try:
-        controller.cam.error.connect(_on_error)
-        controller.cam.roi.connect(_on_roi)
-        controller.cam.gains.connect(_on_gains)
-        controller.cam.timing.connect(_on_timing)
+        for signal, callback in ((controller.cam.error, _on_error), (controller.cam.roi, _on_roi),
+                                 (controller.cam.gains, _on_gains), (controller.cam.timing, _on_timing)):
+            signal.connect(callback)
+            connections.append((signal, callback))
         controller.open()
         _check_capture_state()
         if roi is None:
@@ -351,6 +363,7 @@ def fetch_frames(
             except Exception:
                 pass
         controller.cam.frame.connect(_on_frame)
+        connections.append((controller.cam.frame, _on_frame))
         try:
             controller.refresh_timing()
         except Exception:
@@ -419,26 +432,11 @@ def fetch_frames(
             _check_capture_state()
             sleep(0.002)
     finally:
-        try:
-            controller.cam.error.disconnect(_on_error)
-        except Exception:
-            pass
-        try:
-            controller.cam.frame.disconnect(_on_frame)
-        except Exception:
-            pass
-        try:
-            controller.cam.timing.disconnect(_on_timing)
-        except Exception:
-            pass
-        try:
-            controller.cam.gains.disconnect(_on_gains)
-        except Exception:
-            pass
-        try:
-            controller.cam.roi.disconnect(_on_roi)
-        except Exception:
-            pass
+        for signal, callback in reversed(connections):
+            try:
+                signal.disconnect(callback)
+            except Exception:
+                pass
         try:
             controller.stop()
         except Exception:
@@ -447,6 +445,13 @@ def fetch_frames(
             controller.close()
         except Exception:
             pass
+        # This is a transient stop request, not part of the recording. Clean it
+        # here as well as in the GUI, including when the GUI has already closed.
+        if stop_flag is not None:
+            try:
+                stop_flag.unlink(missing_ok=True)
+            except OSError:
+                log.warning("Could not remove stop flag %s", stop_flag, exc_info=True)
 
     if not collected:
         if capture_error:

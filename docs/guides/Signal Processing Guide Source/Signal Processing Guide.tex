@@ -1,0 +1,765 @@
+\documentclass[a4paper,11pt]{article}
+\usepackage[margin=20mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,newtxtext,newtxmath}
+\usepackage{booktabs,array,enumitem,microtype}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\abovedisplayskip}{6pt}
+\setlength{\belowdisplayskip}{6pt}
+\setlength{\abovedisplayshortskip}{4pt}
+\setlength{\belowdisplayshortskip}{4pt}
+\setlength{\emergencystretch}{2em}
+\newcommand{\guideheading}[1]{\par\addvspace{7pt}\noindent\textbf{#1}\par\nobreak}
+\newcommand{\guidenote}[1]{{\fontsize{10}{11.3}\selectfont #1\par}}
+\begin{document}
+\fontsize{11}{12.2}\selectfont
+
+
+\begin{center}{\fontsize{15}{17}\selectfont\bfseries Signal Processing Guide}\end{center}
+
+\begin{center}\small R85 and R87  |  19 October 2026\end{center}
+
+Use Part 1 to recover rod orientation from four intensity channels. Part 2 explains the model, derives the coefficients for other media and collection angles, and describes calibration and the measured-mask option.\par
+
+\guidenote{\textbf{Two ways to use this guide.} For the \textbf{circular-hole approximation}, use the \(A,B,C\) table and angle equations below. For the \textbf{measured hole outline}, use \path{optics_simulation.py} with four calibrated intensities and a supplied pupil mask (section 8). For APD data, apply the gain and matrix correction in section 3 before either route. An irregular hole breaks rotational symmetry, so one fixed \(A,B,C\) triplet cannot generally describe its response at every orientation. The difference is small over most angles for the supplied masks; section 8 quantifies it and shows the limits.}
+
+\guideheading{Part 1  Quick reference}
+
+\guideheading{1  Choose the collection model}
+
+R85 is used for all data collected from room 85 setups, including the polarisation camera and the APD setup. R87 is for the standalone APD setup in room 87. The table includes Fresnel transmission and a centred circular hole; it ignores the irregular hole outline. The APD corrections in section 3 are additional for APD recorded data in both setups.\par
+
+\begin{center}\small\renewcommand{\arraystretch}{1.15}\begin{tabular}{lccccc}\toprule
+
+\textbf{Setup} & \textbf{Sample n} & \textbf{A} & \textbf{B} & \textbf{C} & \textbf{r limit} \\\midrule
+
+R85 & 1.330 & 0.097968 & 0.011537 & 0.101575 & 0.927584 \\
+
+R85 & 1.398 & 0.072303 & 0.027556 & 0.095152 & 0.952872 \\
+
+R85 & 1.470 & 0.056472 & 0.036047 & 0.089462 & 0.966968 \\
+
+R87 & 1.330 & 0.098010 & 0.011972 & 0.102052 & 0.927896 \\
+
+R87 & 1.398 & 0.072339 & 0.027975 & 0.095607 & 0.953084 \\
+
+R87 & 1.470 & 0.056502 & 0.036449 & 0.089895 & 0.967120 \\
+
+\bottomrule\end{tabular}\end{center}
+
+\guidenote{Medium values: water n = 1.330; nominal 50\% glycerol n = 1.398; nominal 99.5\% glycerol n = 1.470. These are model inputs, not measurements of a particular sample. Use the refractive index at the experimental wavelength and temperature if known.}
+
+\guidenote{Both setups assume outer NA 1.30 and the same Cargille Type B oil at 632.8 nm and 23\({}^\circ\)C: effective glass/\allowbreak{}oil \(n_o=1.512682\). Hole NA: R85 0.39; R87 0.38. For other refractive indices and NA values within the model's range, see section 5.}
+
+\guideheading{2  Recover the angles}
+
+{\hangindent=1.5em\hangafter=1 1.\enspace The equations below assume suitable background/interference treatment. This depends on the setup and is outside the scope of this guide. For APDs, apply section 3 next. For the camera, make sure to use the correct analyser-pixel mapping. Do not apply an APD matrix to camera data. Calculate:\par}
+
+\[
+X=\frac{I_0-I_{90}}{I_0+I_{90}},\qquad Y=\frac{I_{45}-I_{135}}{I_{45}+I_{135}},\qquad r=\sqrt{X^2+Y^2}.
+\]
+
+
+
+\[
+\theta=\arcsin\sqrt{\frac{Ar}{C-Br}},\qquad \varphi=\tfrac12\operatorname{atan2}(Y,X),\qquad r_{\mathrm{lim}}=\frac{C}{A+B}.
+\]
+
+
+{\hangindent=1.5em\hangafter=1 2.\enspace Convert radians to degrees. \(\theta\) = 0\({}^\circ\) is along the optical axis; \(\theta\) = 90\({}^\circ\) is in the coverslip plane if the coverslip normal is aligned with that axis. \(\varphi\) is the in-plane direction, measured from the calibrated 0\({}^\circ\) analyser axis.\par}
+
+\guidenote{Use unsaturated measurements with positive analyser-pair sums. Values above \(r_{\mathrm{lim}}\) have no valid angle under this model; flag them rather than clipping them.}
+
+\guidenote{For the circular model, \(\varphi\) and \(\varphi+180^\circ\), and \(\theta\) and \((180^\circ-\theta)\), give the same intensities. At \(r=0\), \(\varphi\) is undefined.}
+
+\clearpage
+
+\guideheading{3  Additional corrections for APD signals}
+
+{\hangindent=1.5em\hangafter=1 1.\enspace Reorder the recorded channels to [0\({}^\circ\), 90\({}^\circ\), 45\({}^\circ\), 135\({}^\circ\)].\par}
+
+{\hangindent=1.5em\hangafter=1 2.\enspace Correct for background and interference first whenever possible.\par}
+
+{\hangindent=1.5em\hangafter=1 3.\enspace Apply the correction below, then use the equations in section 2.\par}
+
+
+\[
+\mathbf{I}_{\mathrm{true}} = M\operatorname{diag}(\mathbf{g})\mathbf{I}_{\mathrm{corrected}}.
+\]
+
+
+\guidenote{\(\mathbf I_{\mathrm{true}}\) denotes the estimated ideal four-channel column vector, in [0, 90, 45, 135] order; \(\mathbf I_{\mathrm{corrected}}\) is the detector vector after background/interference handling. \(M\) is the supplied inverse optical/calibration matrix; \(\operatorname{diag}(\mathbf g)\) multiplies each input channel by its specified inverse-gain factor. These are calibration factors, not camera display gain.}
+
+\guideheading{R85 APDs on the Polarcam setup}
+
+Hugh's SI says that the optical transmissions were measured and the detector scaling factors were fitted. It calls the matrix below the \emph{complete applied correction matrix}. It therefore includes both the optical correction and the fitted channel scaling.\par
+
+{\small\setlength{\arraycolsep}{5pt}
+\[
+M_{85}=\begin{bmatrix}2.56410256&0&0&0\\0&2.65305220&0&0\\-0.04047189&0.04187587&1.87478350&-0.00045528\\-0.04045247&0.04185578&-0.00046721&1.82373830\end{bmatrix}.
+\]
+}
+
+\guidenote{\textbf{Use \(\mathbf g=(1,1,1,1)\) with this reference calibration.} Do not apply another full detector-gain correction.}
+
+\guideheading{R87 separate APD setup}
+
+The matrix below reproduces Martin's historical optical correction. Detector gains are handled separately in that workflow. Its current applicability and the signs of the bottom-left \(2\times2\) block still need verification. Measure the cube properties and test known polarisation inputs before relying on it as a current calibration; section 6 explains the unresolved sign convention.\par
+
+{\small\setlength{\arraycolsep}{5pt}
+\[
+M_{87,\mathrm{old}}\approx\begin{bmatrix}0.82236842&0&0&0\\0&0.84459459&0&0\\0.01626027&-0.01669973&0.81483388&-0.00031207\\0.01626027&-0.01669973&-0.00031881&0.79761150\end{bmatrix}.
+\]
+}
+
+\guidenote{\textbf{This matrix includes an additional \(1/8\) factor following Martin's script.} This additional factor changes the overall intensity scaling by \(1/8\) but leaves \(X,Y,r,\theta,\varphi\) unchanged. The factor is kept for consistency, but should be reconsidered when recomputing the correction matrix}
+
+\guideheading{Gain calibration}
+
+Measure relative detector responses at the APDs wherever possible; the correction uses their inverses. If independent measurements are unavailable, a constrained fit to \(I_0+I_{90}=I_{45}+I_{135}\) can estimate relative scaling from sufficiently varied polarisation states. See section 6.\par
+
+\clearpage
+
+\guideheading{Part 2  Model and derivation}
+
+\guideheading{4  From a dipole to the collected field}
+
+The calculation follows the light from the rod to the detector:
+\[
+\text{rod orientation}
+\ \longrightarrow\ \text{radiated field}
+\ \longrightarrow\ \text{interface and objective}
+\ \longrightarrow\ \text{four analyser intensities}.
+\]
+This is a forward model: we first predict the intensities for a known rod direction. Section 5 then reverses the relation to recover a direction from measured intensities.
+
+\guideheading{4.1  The three different kinds of angle}
+
+Take \(z\) along the optical axis towards the collecting objective, with \(x\) along the calibrated \(0^\circ\) analyser direction and \(y\) along \(90^\circ\). The sample interface is assumed perpendicular to \(z\). Keep the following angles separate:
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{p{23mm}p{31mm}p{100mm}}
+\toprule
+Object & Symbols & Meaning\\
+\midrule
+Rod & \(\theta,\varphi\) & \(\theta\): tilt from \(z\). \(\varphi\): direction of the rod's projection into the \(xy\) plane, measured from \(x\).\\
+Light ray & \(\alpha_s,\alpha_o,\chi\) & \(\alpha_s,\alpha_o\): ray angles from \(z\) in the sample and oil/glass. \(\chi\): azimuth of that ray around \(z\).\\
+Analyser & \(\psi\) & Direction of the transmitted electric-field component in the detector plane: \(0^\circ,90^\circ,45^\circ,135^\circ\).\\
+\bottomrule
+\end{tabular}
+\end{center}
+A rod at one fixed \((\theta,\varphi)\) sends light into many different ray directions \((\alpha_s,\chi)\). The objective collects a range of those directions. The back focal plane (BFP) sorts the light by ray direction.
+
+\guideheading{4.2  Rod as an electric dipole}
+
+In the longitudinal-dipole approximation, the illuminating light drives an oscillating electric charge separation along the rod's long axis. We describe the instantaneous rod direction by the unit vector
+\[
+\mathbf d=
+\begin{bmatrix}
+d_x\\d_y\\d_z
+\end{bmatrix}
+=
+\begin{bmatrix}
+\sin\theta\cos\varphi\\
+\sin\theta\sin\varphi\\
+\cos\theta
+\end{bmatrix}.
+\]
+The unit vector specifies direction only. The overall scattering strength and excitation strength will enter a separate common intensity scale \(K\). Transverse rod response is not considered.
+
+For a light ray travelling along a unit vector \(\hat{\mathbf k}_s\), the far-field electric amplitude has the direction
+\[
+\mathbf e_{\mathrm{rad}}\ \propto\
+\mathbf d-(\mathbf d\cdot\hat{\mathbf k}_s)\hat{\mathbf k}_s,
+\qquad
+\hat{\mathbf k}_s=
+\begin{bmatrix}
+\sin\alpha_s\cos\chi\\
+\sin\alpha_s\sin\chi\\
+\cos\alpha_s
+\end{bmatrix}.
+\]
+The dot product \(\mathbf d\cdot\hat{\mathbf k}_s\) measures the component of the dipole along the ray. Subtracting that component leaves the electric field perpendicular to the ray, as required for a propagating light wave.
+
+For a unit dipole, the angular radiation strength is consequently proportional to
+\[
+\left|\mathbf e_{\mathrm{rad}}\right|^2
+\ \propto\ 1-(\mathbf d\cdot\hat{\mathbf k}_s)^2.
+\]
+There is no dipole radiation exactly along the dipole axis, and the strongest radiation is perpendicular to it. This gives the familiar doughnut-shaped radiation pattern. A high-NA objective collects a substantial range of oblique rays, so its detected polarisation cannot be inferred just by projecting the rod onto the camera plane.
+
+\guideheading{4.3  Refraction, NA and the hole in the mirror}
+
+Write \(n_s\) for the sample refractive index and \(n_o\) for the effective glass/oil index. They must refer to the measurement wavelength and temperature. This model combines glass and oil into one collection medium; it does not calculate separate reflections at every glass/oil boundary.
+
+Snell's law gives a useful common radial coordinate:
+\[
+q=n_s\sin\alpha_s=n_o\sin\alpha_o.
+\]
+Here \(q\) is dimensionless and has the meaning of a ray's numerical aperture. For an ideal objective obeying the sine condition, BFP radius is proportional to \(q\); any relay magnification changes the proportionality constant. Near-axis rays arrive near the pupil centre, and more oblique rays arrive further out.
+
+The outer pupil admits rays up to \(q_{\mathrm{out}}=\mathrm{NA}_{\mathrm{outer}}\). The central hole excludes rays below \(q_{\mathrm{in}}=\mathrm{NA}_{\mathrm{inner}}\). A centred circular hole therefore leaves an annulus:
+\[
+q_{\mathrm{in}}\leq q\leq q_{\mathrm{out}},\qquad 0\leq\chi<2\pi.
+\]
+It removes the same range of ray directions for every rod; it does not directly select rods by their \(\theta\).
+
+For compact equations, define
+\[
+c_s(q)=\cos\alpha_s=\sqrt{1-\left(\frac q{n_s}\right)^2},
+\qquad
+c_o(q)=\cos\alpha_o=\sqrt{1-\left(\frac q{n_o}\right)^2}.
+\]
+The square roots remain real throughout the integration when
+\[
+0\leq q_{\mathrm{in}}<q_{\mathrm{out}}<\min(n_s,n_o).
+\]
+The table satisfies this condition. Inserting an air sample, \(n_s=1\), while retaining outer NA 1.3 would not: the additional rays require a model that includes non-propagating sample-side fields and their coupling to the substrate. The present formulas do not supply that model.
+
+Refraction changes the direction of the light ray. It does not bend the physical rod. Once this forward model is inverted, do not apply a second Snell-law correction to the recovered rod angle \(\theta\).
+
+\guideheading{4.4  Resolve each ray into p and s polarisation}
+
+For each ray, the plane containing that ray and the interface normal is its plane of incidence. The p-polarised electric field lies in that plane; the s-polarised field is perpendicular to it. These directions change with \(\chi\), unlike the fixed \(0^\circ/90^\circ\) analyser axes.
+
+Two unit vectors perpendicular to the sample-side ray are
+\[
+\hat{\mathbf e}_p=
+\begin{bmatrix}
+c_s\cos\chi\\c_s\sin\chi\\-q/n_s
+\end{bmatrix},
+\qquad
+\hat{\mathbf e}_s=
+\begin{bmatrix}
+-\sin\chi\\\cos\chi\\0
+\end{bmatrix}.
+\]
+Projecting the dipole field onto them gives the incident amplitudes
+\[
+\begin{aligned}
+e_p&=\mathbf d\cdot\hat{\mathbf e}_p
+=c_s(d_x\cos\chi+d_y\sin\chi)-\frac q{n_s}d_z,\\
+e_s&=\mathbf d\cdot\hat{\mathbf e}_s
+=-d_x\sin\chi+d_y\cos\chi.
+\end{aligned}
+\]
+The subtraction along \(\hat{\mathbf k}_s\) in section 4.2 contributes nothing to either dot product, because both basis vectors are perpendicular to that ray.
+
+At a flat lossless interface, continuity of the tangential electric and magnetic fields gives the Fresnel electric-amplitude transmissions\footnote{R. Paschotta, \emph{Fresnel Equations}, RP Photonics Encyclopedia, \url{https://www.rp-photonics.com/fresnel_equations.html}.}:
+\[
+\boxed{
+t_s=\frac{2n_sc_s}{n_sc_s+n_oc_o},
+\qquad
+t_p=\frac{2n_sc_s}{n_oc_s+n_sc_o}.
+}
+\]
+The transmitted amplitudes are \(E_s=t_s e_s\) and \(E_p=t_p e_p\). The subscript \(s\) in \(n_s,c_s\) means \emph{sample}; in \(e_s,t_s\) it means \emph{s polarisation}.
+
+These are field factors. Power depends on the squared field and on the medium and beam geometry. The transmitted fraction of incident power is
+\[
+T_j=\frac{n_oc_o}{n_sc_s}|t_j|^2,\qquad j=s,p.
+\]
+Thus using \(t_j\), \(|t_j|^2\), or \(T_j\) interchangeably would give different and generally incorrect results.
+
+\guideheading{4.5  The \(\sqrt{c_o}/c_s\) BFP field factor}
+
+The radiation pattern describes power per unit solid angle. A BFP image uses a flat area coordinate. We must account for that change of coordinates as well as the interface transmission.
+
+A small patch of ray directions on a unit sphere has solid angle
+\[
+\mathrm d\Omega_s=\sin\alpha_s\,\mathrm d\alpha_s\,\mathrm d\chi.
+\]
+Since \(q=n_s\sin\alpha_s\), we have \(\mathrm dq=n_sc_s\,\mathrm d\alpha_s\). Therefore
+\[
+\mathrm d\Omega_s=\frac{q\,\mathrm dq\,\mathrm d\chi}{n_s^2c_s}.
+\]
+For either polarisation component, transmitted power from that patch is proportional to
+\[
+\begin{aligned}
+\mathrm d\mathcal P_j
+&\propto |e_j|^2 T_j\,\mathrm d\Omega_s\\
+&=\frac{n_o}{n_s}|t_je_j|^2
+  \frac{c_o}{c_s^2}\,
+  \frac{q\,\mathrm dq\,\mathrm d\chi}{n_s^2}.
+\end{aligned}
+\]
+The prefactor \(n_o/n_s\) is common to every ray and analyser for a fixed pair of media, so it can be absorbed into \(K\). The remaining geometry factor in the intensity is \(c_o/c_s^2\). The equivalent factor multiplying a field amplitude is its square root:
+\[
+\boxed{F(q)=\frac{\sqrt{c_o}}{c_s},\qquad F(q)^2=\frac{c_o}{c_s^2}.}
+\]
+This derives the weighting used in the implementation from power conservation. It is not an extra empirical gain correction. The Fresnel amplitude factors have already entered \(E_p,E_s\); do not multiply by the Fresnel power fractions again.
+
+As a check, when the two refractive indices are equal, \(c_s=c_o=c\), giving \(F=1/\sqrt c\). The intensity factor is then \(1/c\). Dividing the \emph{field} by \(c\) instead would produce \(1/c^2\) after squaring and over-weight oblique rays.
+
+\guideheading{4.6  From local ray polarisation to fixed analyser channels}
+
+The ideal collecting objective redirects the rays into a common propagation direction. It maps local p polarisation to the radial pupil direction \((\cos\chi,\sin\chi)\), and local s polarisation to the tangential direction \((-\sin\chi,\cos\chi)\). With the power weighting just derived, the normalised pupil-field components are
+\[
+\begin{aligned}
+E_x&=F(E_p\cos\chi-E_s\sin\chi),\\
+E_y&=F(E_p\sin\chi+E_s\cos\chi).
+\end{aligned}
+\]
+For example, at \(\chi=0\), the p field points along \(x\) and the s field along \(y\). At \(\chi=90^\circ\), those local directions have rotated. This is why a high-NA collection model needs vector fields.
+
+An ideal analyser at angle \(\psi\) passes the field component
+\[
+E_\psi=E_x\cos\psi+E_y\sin\psi.
+\]
+Add these field components before squaring. They are components of the same optical field, so their interference within the analyser projection is part of the signal model.
+
+Let \(P(q,\chi)\) be the \emph{intensity} transmission of the pupil mask: 0 in a blocked region, 1 in a clear region, or an appropriate fraction for partial transmission. Our normalisation is
+\[
+\boxed{
+I_\psi=\frac{K}{4\pi}
+\int_0^{2\pi}\int
+P(q,\chi)\,|E_x\cos\psi+E_y\sin\psi|^2
+\frac{q\,\mathrm dq\,\mathrm d\chi}{n_s^2}.
+}
+\]
+The factor \(1/(4\pi)\) fixes the coefficient convention used in the table; it is not an APD splitter correction. \(K\) absorbs the common physical scale factors omitted from the normalised field.
+
+The calculation assumes a single linear dipole, ideal objective mapping, a flat effective lossless interface, and adequate collection of the image-plane signal. It omits multilayer reflections, near-field substrate effects, pupil-dependent aberrations and orientation-dependent losses from a small extraction aperture. Retardance and the APD optical train require their own calibration.
+
+\clearpage
+
+\guideheading{5  Circular hole coefficients and angle recovery}
+
+A circular annulus has no preferred azimuth. This symmetry lets us replace the two-dimensional pupil integral by three numbers, \(A,B,C\). This section first explains what those numbers mean, then derives their integrals and the angle inverse.
+
+\guideheading{5.1  Three test dipoles explain the coefficients}
+
+Imagine three equally strong unit dipoles: one pointing along \(x\), one along \(y\), and one along \(z\). Observe each through the \(0^\circ\) analyser and call their normalised collected intensities \(J_x,J_y,J_z\). The subscript describes the \emph{dipole direction}, not a detector channel.
+
+The field is linear in \((d_x,d_y,d_z)\), so its squared amplitude contains squared components and cross terms. On integrating a complete circular annulus, the cross terms cancel by symmetry. The result is
+\[
+\frac{I_0}{K}=J_xd_x^2+J_yd_y^2+J_zd_z^2.
+\]
+For instance, terms proportional to \(\sin\chi\cos\chi\) contribute equally with opposite signs in different parts of the annulus. An irregular or displaced mask need not produce this cancellation; section 8 treats that case.
+
+Define
+\[
+\boxed{
+A=J_z,\qquad
+B=\frac{J_x+J_y}{2}-J_z,\qquad
+C=\frac{J_x-J_y}{2}.
+}
+\]
+Equivalently,
+\begin{center}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{lll}
+\toprule
+Test rod & Direction relative to \(0^\circ\) analyser & \(I_0/K\)\\
+\midrule
+Along \(z\) & Axial & \(A\)\\
+Along \(x\) & In-plane, parallel & \(A+B+C\)\\
+Along \(y\) & In-plane, perpendicular & \(A+B-C\)\\
+\bottomrule
+\end{tabular}
+\end{center}
+Thus \(A\) is the per-analyser collection response of an axial dipole of fixed strength. \(A+B\) is the average of the parallel and perpendicular in-plane responses. \(C\) is half their difference and determines the polarisation contrast. \(B\) is the change in the mean response between axial and in-plane orientations; it is not a background offset.
+
+Substituting the components of \(\mathbf d\) gives
+\[
+\begin{aligned}
+\frac{I_0}{K}
+&=J_x\sin^2\theta\cos^2\varphi
+ +J_y\sin^2\theta\sin^2\varphi
+ +J_z\cos^2\theta\\
+&=A+B\sin^2\theta+C\sin^2\theta\cos2\varphi.
+\end{aligned}
+\]
+The last line uses \(\cos^2\varphi=(1+\cos2\varphi)/2\), \(\sin^2\varphi=(1-\cos2\varphi)/2\), and \(\cos^2\theta=1-\sin^2\theta\). Rotating the analyser to \(\psi\) changes only the relative in-plane angle:
+\[
+\boxed{
+I_\psi=K\left[A+B\sin^2\theta+
+C\sin^2\theta\cos2(\psi-\varphi)\right].
+}
+\]
+The doubled angle follows from squaring a projected electric-field amplitude. An analyser has the same transmission axis at \(\psi\) and \(\psi+180^\circ\).
+
+\guideheading{5.2  Calculate the three responses from the pupil fields}
+
+For a clear circular annulus, set \(P=1\) between \(q_{\mathrm{in}}\) and \(q_{\mathrm{out}}\), and zero elsewhere. Collect the radial area and field-weighting factors into
+\[
+w(q)=\frac{q}{n_s^2}F(q)^2
+=\frac{q\,c_o(q)}{n_s^2c_s(q)^2}.
+\]
+To shorten the following algebra, write \(p(q)=t_p(q)c_s(q)\). This is only an abbreviation for an amplitude factor.
+
+For the \(0^\circ\) analyser, \(E_\psi=E_x\). Substituting the three unit dipoles into section 4.6 gives
+\[
+\begin{array}{ll}
+\mathbf d=(1,0,0): & E_x/F=p\cos^2\chi+t_s\sin^2\chi,\\[2pt]
+\mathbf d=(0,1,0): & E_x/F=(p-t_s)\sin\chi\cos\chi,\\[2pt]
+\mathbf d=(0,0,1): & E_x/F=-t_p(q/n_s)\cos\chi.
+\end{array}
+\]
+For the lossless propagating-ray model all these factors are real, so the squared magnitudes are ordinary squares. Define an azimuthal average by
+\[
+\langle f\rangle_\chi=\frac{1}{2\pi}\int_0^{2\pi}f(\chi)\,\mathrm d\chi.
+\]
+The needed averages are
+\[
+\langle\cos^2\chi\rangle_\chi=\tfrac12,\qquad
+\langle\cos^4\chi\rangle_\chi
+=\langle\sin^4\chi\rangle_\chi=\tfrac38,\qquad
+\langle\sin^2\chi\cos^2\chi\rangle_\chi=\tfrac18.
+\]
+The \(1/(4\pi)\) normalisation in section 4.6 means that the azimuthal integral supplies one half of these averages. Therefore
+\[
+\begin{aligned}
+J_x&=\frac1{16}\int_{q_{\mathrm{in}}}^{q_{\mathrm{out}}}
+       (3p^2+2pt_s+3t_s^2)\,w(q)\,\mathrm dq,\\
+J_y&=\frac1{16}\int_{q_{\mathrm{in}}}^{q_{\mathrm{out}}}
+       (p-t_s)^2\,w(q)\,\mathrm dq,\\
+J_z&=\frac14\int_{q_{\mathrm{in}}}^{q_{\mathrm{out}}}
+       t_p^2\left(\frac q{n_s}\right)^2w(q)\,\mathrm dq.
+\end{aligned}
+\]
+These equations give an explicit route from the fields to the coefficients, without fitting any rod angles.
+
+\guideheading{5.3  General formulas for another medium, oil or hole size}
+
+Insert those three responses into the definitions of \(A,B,C\):
+\[
+\boxed{\begin{aligned}
+A&=\frac14\int_{q_{\mathrm{in}}}^{q_{\mathrm{out}}}
+       t_p^2\left(\frac q{n_s}\right)^2w(q)\,\mathrm dq,\\[4pt]
+B&=\frac18\int_{q_{\mathrm{in}}}^{q_{\mathrm{out}}}
+       \left[(t_pc_s)^2+t_s^2\right]w(q)\,\mathrm dq-A,\\[4pt]
+C&=\frac1{16}\int_{q_{\mathrm{in}}}^{q_{\mathrm{out}}}
+       (t_pc_s+t_s)^2w(q)\,\mathrm dq.
+\end{aligned}}
+\]
+Here \(c_s,c_o,t_s,t_p,w\) are evaluated at each \(q\), with
+\[
+q_{\mathrm{in}}=\mathrm{NA}_{\mathrm{inner}},\qquad
+q_{\mathrm{out}}=\mathrm{NA}_{\mathrm{outer}}.
+\]
+These are the requested functions
+\[
+(A,B,C)=\mathcal F
+\left(n_s,n_o,\mathrm{NA}_{\mathrm{inner}},\mathrm{NA}_{\mathrm{outer}}\right)
+\]
+within the assumptions of section 4. They are one-dimensional definite integrals rather than a short polynomial in refractive index. Numerical quadrature means evaluating the integrands at a set of radial positions and taking a weighted sum; it is straightforward and does not require a fit to experimental data.
+
+Use the sample and oil indices at the same wavelength and temperature. The oil's \(n_D\) is its index at the sodium D reference wavelength, not a wavelength-independent constant. With different glass and oil indices, or a more complete interface model, additional parameters would be needed.
+
+The numerical fractions \(1/4,1/8,1/16\) above arise from the azimuthal integration and our common normalisation. They are unrelated to the historical APD matrix's \(1/8\). Multiplying all three coefficients by the same positive constant simply rescales \(K\); their ratios, and therefore the recovered angles, are unchanged.
+
+\guideheading{5.4  Collection efficiency and excitation are separate}
+
+The three test dipoles were defined to have the same strength. A real rod need not scatter equally strongly at every orientation. The common factor \(K\) includes the rod response and the excitation, as well as common collection and detector scale factors.
+
+For an ideal longitudinal dipole driven by a normally incident circularly polarised plane wave,
+\[
+\mathbf E_{\mathrm{exc}}\ \propto\
+\frac{\hat{\mathbf x}+i\hat{\mathbf y}}{\sqrt2},
+\qquad
+|\mathbf d\cdot\mathbf E_{\mathrm{exc}}|^2
+\ \propto\ \tfrac12\sin^2\theta.
+\]
+In that ideal excitation model, \(K(\theta)\propto\sin^2\theta\). The factor \(1/2\) can be included in the overall scale. A focused excitation field, transverse rod response or other illumination geometry can change this dependence.
+
+This is why \(A>0\) does not predict that a vertical rod will necessarily be bright. \(A\) describes how an axial dipole would be collected \emph{if it were excited to the stated strength}; the ideal transverse excitation above does not excite it at \(\theta=0\).
+
+A common nonzero \(K\) cancels from the channel ratios for one fixed orientation. It still affects whether the rod is detected and how noisy its angle is. If the rod moves during an exposure, the measured intensities are time averages with an orientation-dependent brightness weight; cancelling one common scale does not recover the instantaneous angles.
+
+\guideheading{5.5  Derive \(X,Y,r\) from the four intensities}
+
+Let \(u=\sin^2\theta\). Substitution of the four analyser angles gives
+\[
+\begin{aligned}
+I_0&=K(A+Bu+Cu\cos2\varphi),\\
+I_{90}&=K(A+Bu-Cu\cos2\varphi),\\
+I_{45}&=K(A+Bu+Cu\sin2\varphi),\\
+I_{135}&=K(A+Bu-Cu\sin2\varphi).
+\end{aligned}
+\]
+Adding an opposite pair removes its angular modulation:
+\[
+I_0+I_{90}=I_{45}+I_{135}=2K(A+Bu).
+\]
+Subtracting a pair removes its common part:
+\[
+I_0-I_{90}=2KCu\cos2\varphi,\qquad
+I_{45}-I_{135}=2KCu\sin2\varphi.
+\]
+Dividing differences by sums removes \(K\), giving
+\[
+X=\frac{Cu}{A+Bu}\cos2\varphi,\qquad
+Y=\frac{Cu}{A+Bu}\sin2\varphi.
+\]
+Consequently,
+\[
+\boxed{
+X=r\cos2\varphi,\quad
+Y=r\sin2\varphi,\quad
+r=\sqrt{X^2+Y^2}=\frac{C\sin^2\theta}{A+B\sin^2\theta}.
+}
+\]
+In an \(X/Y\) plot, \(\theta\) sets the distance from the origin and \(2\varphi\) sets the direction around it. A rod rotating in azimuth at fixed \(\theta\) traces a circle; a restricted motion may trace only part of one. This interpretation assumes the corrected signals follow the circular collection model.
+
+The pair-sum equality is also the relation used for APD gain fitting. Agreement is a consistency check on the channels, not proof that all signal comes from one rod.
+
+\guideheading{5.6  Invert the relation and identify the angle limits}
+
+The azimuth follows from the direction of the \(X/Y\) vector:
+\[
+\varphi=\tfrac12\operatorname{atan2}(Y,X)\pmod{\pi}.
+\]
+Unlike \(\arctan(Y/X)\), atan2 retains the signs of both components and therefore distinguishes the quadrants of the \(X/Y\) plane.
+
+For the polar angle, solve the radius equation explicitly:
+\[
+r=\frac{Cu}{A+Bu}
+\ \Longrightarrow\
+Ar+Bru=Cu
+\ \Longrightarrow\
+u=\frac{Ar}{C-Br}.
+\]
+Taking the branch \(0\leq\theta\leq90^\circ\) gives
+\[
+\boxed{\theta=\arcsin\sqrt{\frac{Ar}{C-Br}}.}
+\]
+For physical coefficients with \(A>0\), \(C>0\) and positive \(A+Bu\), the radius increases monotonically with \(u\), since
+\[
+\frac{\mathrm dr}{\mathrm du}=\frac{AC}{(A+Bu)^2}>0.
+\]
+The largest radius occurs at \(u=1\), or \(\theta=90^\circ\):
+\[
+\boxed{r_{\mathrm{lim}}=\frac{C}{A+B}.}
+\]
+A finite high-NA objective collects polarisation components beyond a simple in-plane projection. Even an ideal in-plane rod can therefore give signal in the perpendicular analyser, so its radius need not reach 1. For the R85 water example, the limit is about 0.928.
+
+The circular model contains \(\sin^2\theta\) and doubled azimuths, so it cannot distinguish \(\theta\) from \(\pi-\theta\), or \(\varphi\) from \(\varphi+\pi\). At \(r=0\), the \(X/Y\) vector has no direction, so \(\varphi\) is undefined. A numerical atan2 result of zero at the origin must not be interpreted as a measured azimuth.
+
+\guideheading{5.7  Check against the homogeneous-medium result}
+
+If \(n_s=n_o=n\), there is no refractive-index step: \(t_s=t_p=1\), \(c_s=c_o=c\). The radial weight becomes
+\[
+w(q)\,\mathrm dq=\frac{q\,\mathrm dq}{n^2c}=-\mathrm dc,
+\qquad
+c=\sqrt{1-(q/n)^2}.
+\]
+The integrals can then be evaluated analytically. For a filled cone with outer NA, define \(v=\sqrt{1-(\mathrm{NA}/n)^2}\). We use \(v\) here to avoid confusing this ray-angle cosine with \(u=\sin^2\theta\) above:
+\[
+\begin{aligned}
+F_A(\mathrm{NA};n)&=\frac16-\frac v4+\frac{v^3}{12},\\
+F_B(\mathrm{NA};n)&=\frac v8-\frac{v^3}{8},\\
+F_C(\mathrm{NA};n)&=\frac7{48}-\frac v{16}
+                  -\frac{v^2}{16}-\frac{v^3}{48}.
+\end{aligned}
+\]
+These are the coefficients given by Fourkas.\footnote{J. T. Fourkas, Rapid determination of the three-dimensional orientation of single molecules, \emph{Optics Letters} \textbf{26}, 211--213 (2001), \url{https://doi.org/10.1364/OL.26.000211}.} For an annulus, subtract the inner-cone coefficient from the corresponding outer-cone coefficient.
+
+\guideheading{5.8  Conventions, uncertainty and experimental checks}
+
+The forward and inverse equations are exact within the stated model, but their noise sensitivity varies with angle. Differentiating with respect to \(\theta\), in radians, gives
+\[
+\frac{\mathrm dr}{\mathrm d\theta}
+=\frac{AC\sin2\theta}{(A+B\sin^2\theta)^2}.
+\]
+This derivative approaches zero near both \(0^\circ\) and \(90^\circ\): a small measured change in radius can then correspond to a large angle change. Near the origin, the vector direction and hence \(\varphi\) are also poorly determined. Because \(r=\sqrt{X^2+Y^2}\) cannot be negative, noise around the origin can produce a positive radius even if the underlying anisotropy is zero.
+
+A radius above \(r_{\mathrm{lim}}\) has no real polar angle under this inverse. Retain and flag it rather than clipping it to \(90^\circ\). A radius inside the limit does not prove that a spot is a rod or that background and gain corrections are right. Background mismatch, coherent interference, saturation, time averaging and an inaccurate pupil model can all change the result.
+
+\clearpage
+
+\guideheading{6  APD optical and detector corrections}
+
+The correction in section 3 is
+\[
+\boxed{
+\mathbf I_{\mathrm{true}}
+=M\operatorname{diag}(\mathbf g)\mathbf I_{\mathrm{corrected}}.
+}
+\]
+All vectors use the channel order \([0^\circ,90^\circ,45^\circ,135^\circ]\). This section starts with \(\mathbf I_{\mathrm{corrected}}\) as defined in section 3 and explains the two calibration steps.
+
+\guideheading{What the gain factors and matrix do}
+
+The gain factors \(\mathbf g\) correct differences in detector response. Multiplying by \(\operatorname{diag}(\mathbf g)\) means multiplying each input channel by its own factor:
+\[
+\operatorname{diag}(\mathbf g)\mathbf I_{\mathrm{corrected}}
+=
+\begin{bmatrix}
+g_0 I_{0,\mathrm{corrected}}\\
+g_{90} I_{90,\mathrm{corrected}}\\
+g_{45} I_{45,\mathrm{corrected}}\\
+g_{135} I_{135,\mathrm{corrected}}
+\end{bmatrix}.
+\]
+A detector that responds twice as strongly to the same optical input needs half the multiplier, relative to the reference detector.
+
+The optical matrix corrects unequal transmission and polarisation mixing before the APDs. For an optics-only correction, let \(H\) describe how the optics transform the ideal intensities into the gain-corrected detector intensities:
+\[
+\operatorname{diag}(\mathbf g)\mathbf I_{\mathrm{corrected}}
+=H\mathbf I_{\mathrm{true}},
+\qquad M=H^{-1}.
+\]
+This gives the order in section 3: apply the input-channel gain factors first, then the inverse optical matrix. These operations generally cannot be swapped.
+
+\guideheading{Constructing the optical matrix}
+
+Take real field-amplitude transmissions \(a\) along \(0^\circ\) and \(b\) along \(90^\circ\) in the branch feeding the diagonal analysers. This assumes relative phase retardance has been compensated. Since \(a,b\) multiply electric fields, measured power-transmission fractions must be square-rooted to obtain them.
+
+In the \(+45^\circ/-45^\circ\) basis, define
+\[
+E_+=\frac{E_x+E_y}{\sqrt2},\qquad
+E_-=\frac{E_x-E_y}{\sqrt2},\qquad
+\alpha=\frac{a+b}{2},\quad \beta=\frac{a-b}{2}.
+\]
+After the unequal \(x/y\) transmission,
+\[
+E'_+=\alpha E_++\beta E_-,
+\qquad
+E'_-=\beta E_++\alpha E_-.
+\]
+Thus unequal transmission mixes the two diagonal field components. Squaring the fields gives a cross term, with
+\[
+2\operatorname{Re}\langle E_+E_-^*\rangle
+=I_{0,\mathrm{true}}-I_{90,\mathrm{true}}.
+\]
+Here the brackets denote the optical time average used to define intensity. This is the field correlation within the optical model.
+
+Including the remaining branch intensity throughputs \(t_j\), the forward matrix is
+\[
+H=
+\begin{bmatrix}
+t_0&0&0&0\\
+0&t_{90}&0&0\\
++\alpha\beta t_{45}&-\alpha\beta t_{45}&\alpha^2t_{45}&\beta^2t_{45}\\
++\alpha\beta t_{135}&-\alpha\beta t_{135}&\beta^2t_{135}&\alpha^2t_{135}
+\end{bmatrix}.
+\]
+The \(t_j\) values are power factors; \(a,b\) are amplitude factors. If \(\beta\) is instead defined as \((b-a)/2\), the explicit cross-term signs must change with that definition.
+
+Hugh confirmed that the supplied R85 numerical inverse uses the intended signs. Keep that numerical matrix unchanged.
+
+The historical R87 code uses \(\alpha=0.455\), \(\beta=+0.009\), \(t_0=0.152\), \(t_{90}=0.148\), \(t_{45}=0.741\), and \(t_{135}=0.757\), but its forward matrix has the bottom-left cross-term signs opposite to those derived above despite defining \(\beta\) as \((a-b)/2\). Whether it's a genuine error or if the matrix is correct but notation is inconsistent remains unclear.
+
+\guideheading{Estimate gains from the opposite-analyser pair sums}
+
+When independent detector measurements are unavailable, the ideal intensity relation
+\[
+I_{0,\mathrm{true}}+I_{90,\mathrm{true}}
+=I_{45,\mathrm{true}}+I_{135,\mathrm{true}}
+\]
+can be used to fit relative gain factors. This is a \emph{pair-sum} constraint; the optical cross terms in section 6 have already been accounted for by \(M\).
+
+For each trial set of gains, calculate
+\[
+\widehat{\mathbf I}_{\mathrm{true},t}(\mathbf g)
+=M\operatorname{diag}(\mathbf g)\mathbf I_{\mathrm{corrected},t}.
+\]
+The hat indicates an estimate using the trial gains, and \(t\) labels a recorded sample. Define the difference between the two pair sums:
+\[
+\Delta_t(\mathbf g)=
+\widehat I_{0,\mathrm{true},t}
++\widehat I_{90,\mathrm{true},t}
+-\widehat I_{45,\mathrm{true},t}
+-\widehat I_{135,\mathrm{true},t}.
+\]
+Fit the gains by minimising
+\[
+\boxed{\mathcal L(\mathbf g)=\sum_t w_t\,\Delta_t(\mathbf g)^2.}
+\]
+Fix one multiplier, for example \(g_0=1\), and require the others to be positive. Otherwise, setting every gain to zero would give a meaningless zero cost. The weights \(w_t\) can account for unequal measurement uncertainty.
+
+Unmodelled channel offsets or an incorrect optical response can be absorbed into fitted gains, so a low fitting cost does not independently validate the calibration.
+
+Use data spanning varied polarisation states. A nearly stationary rod or a short arc may not provide enough information to determine three independent relative gains. Check that the fit is well constrained and stable across time intervals, and test it on data excluded from fitting.
+
+Use one calibration for recordings made under the same detector and optical conditions, with checks for drift. Avoid fitting each rod separately just to make its trace look physical. Record the fitted gains, matrix, reference channel and data used for the fit.
+
+\clearpage
+
+\guideheading{7  Make a mask from a BFP image}
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=5pt,topsep=5pt]
+\item \textbf{Image the back focal plane.} Use the setup's BFP imaging arrangement, with a scattering sample that illuminates the pupil broadly. Record the whole outer pupil and the hole clearly. This should be an image of the pupil, not the sample plane or the radiation pattern of one rod.
+\item \textbf{Find the pupil centre and radius.} Fit or mark the outer pupil circle. Record its centre \((x_c,y_c)\) and radius \(R\) in image pixels, with \(x\) measured from the left and \(y\) from the top. The outer radius corresponds to the objective NA, normally 1.30 here.
+\item \textbf{Make the binary image.} In an image editor, threshold or trace the clear pupil as white and the blocked regions as black. Save a single-channel PNG or TIFF containing only 0 and 255.
+\item \textbf{Record the image orientation.} Mark which directions in the BFP image correspond to the calibrated \(0^\circ\) and \(90^\circ\) analyser axes, including any image reflection. The script uses these directions to place the mask in the optical model.
+\end{enumerate}
+
+\guideheading{TIFF dimensions and pixel-to-NA calibration}
+
+The supplied masks are \textbf{1000\(\times\)1000 pixels}, single-channel 8-bit TIFFs: white (255) transmits light; black (0) blocks it, including outside the outer pupil. Their calibrated pupil centre is \((x_c,y_c)=(500,500)\), with outer radius \(R=350\) pixels representing \(\mathrm{NA}_{\mathrm{outer}}=1.30\). Coordinates are zero-based: \(x\) is the column from the left and \(y\) the row from the top. The centre is the \emph{outer pupil centre}, not the hole centre; preserve any measured hole offset.
+
+These dimensions are a convenient file convention, not an optical requirement. A new image can have a different size and centre. Pass its actual geometry to \texttt{build\_model} using \texttt{centre\_xy=(xc, yc)}, \texttt{outer\_radius\_px=R} and \texttt{na\_outer=NAout}. The file must contain the full circular outer pupil and enclosed hole(s); the current implementation does not support obstructions touching the outer rim. It reads pixel values and these arguments, not TIFF DPI or physical-size tags.
+
+Before any analyser-axis rotation or reflection, the script maps image pixels to NA coordinates as
+\[
+q_x=\frac{\mathrm{NA}_{\mathrm{outer}}}{R}(x-x_c),\qquad
+q_y=\frac{\mathrm{NA}_{\mathrm{outer}}}{R}(y_c-y).
+\]
+Thus \(\mathrm{NA}_{\mathrm{outer}}/R\) sets the NA per pixel, while \((x_c,y_c)\) sets the origin. The hole's size in NA units comes from this same mapping; there is no separate inner-NA input.
+
+% BEGIN SOURCE BFP FIGURE
+\begin{center}
+\includegraphics[width=.94\linewidth]{bfp_sources_and_masks.png}
+\end{center}
+% END SOURCE BFP FIGURE
+
+\clearpage
+
+\guideheading{8  Recovery with a measured hole mask}
+
+Keep \path{optics_simulation.py}, \path{r85_pupil_transmission.tif} and \path{r87_pupil_transmission.tif} in the same folder. The Python file takes the sample index, oil index and mask, then fits the four calibrated intensities to the full pupil response:
+\begin{verbatim}
+from optics_simulation import build_model, recover_angles
+
+model = build_model(
+    n_sample=1.330, n_oil=1.512682,
+    mask="r85_pupil_transmission.tif",  # or r87...
+)
+result = recover_angles(
+    I0=I0, I45=I45, I90=I90, I135=I135, model=model,
+)
+# First candidate for each measurement:
+theta, phi = result["theta_deg"], result["phi_deg"]
+# All alternative candidates found for each measurement:
+for i, candidates in enumerate(result["solutions"]):
+    print(i, candidates)
+\end{verbatim}
+Inputs may be four numbers or four arrays. Apply any APD gain/matrix correction first. Both supplied masks use outer NA 1.30, centre \((500,500)\) and radius 350 pixels, already set in the file. The assumed image-axis registration must match the setup.
+
+In the supplied-mask examples, the alternative solutions are the familiar circular-model orientation degeneracy, slightly shifted by the irregular hole. For example, the R87 simulation with \((\theta,\varphi)=(40^\circ,25^\circ)\) also admits approximately \((39.922^\circ,205.147^\circ)\): almost the same tilt and an azimuth almost \(180^\circ\) away. Both reproduce the same relative intensities. These are alternative orientation branches, not a large uncertainty interval around one answer. Other masks or orientations need not have exactly this pair of solutions.
+
+\texttt{result["theta\_deg"]} and \texttt{result["phi\_deg"]} contain only the first candidate for each measurement. \texttt{result["solutions"]} contains all distinct, equally good candidates \emph{found by the numerical search}, with their fit residuals; the loop above prints them all. For one measurement, its candidate list is \texttt{result["solutions"][0]}. The first candidate is not necessarily the physically correct branch, and the search does not prove that every possible solution has been found. Fit residuals measure intensity mismatch, not angular uncertainty.
+
+The file contains the implementation details and a simulated example, which also prints all returned candidates. It requires NumPy, SciPy and Pillow.
+
+\guideheading{How much does the circular-hole approximation change the angles?}
+
+For this comparison, the measured masks generate noiseless intensities at known \((\theta,\varphi)\). We then recover the angles with the circular-hole formula in section 2, using inner NA 0.39 for R85 and 0.38 for R87. Both calculations use water \(n_s=1.330\), oil \(n_o=1.512682\), outer NA 1.30 and the same Fresnel/BFP model. Thus the difference comes from replacing the measured hole shape, offset and size with the nominal centred circle.
+
+The plots show the absolute error relative to the known input. Azimuth error uses the smallest difference modulo \(180^\circ\). On the sampled grid, the largest errors over \(10^\circ\leq\theta\leq80^\circ\), across all azimuths, are:
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Setup & Maximum \(|\Delta\theta|\) & Maximum \(|\Delta\varphi|\)\\
+\midrule
+R85 & \(0.067^\circ\) & \(0.356^\circ\)\\
+R87 & \(0.141^\circ\) & \(0.923^\circ\)\\
+\bottomrule
+\end{tabular}
+\end{center}
+The correction is small in this range. Near \(\theta=0\), even a small mask asymmetry can change \(\varphi\) substantially because the in-plane direction becomes poorly defined; exactly at the pole it is undefined. The \(\theta\) inverse also becomes more sensitive near \(90^\circ\). These are model differences, not experimental uncertainty estimates.
+
+% BEGIN MASK ANNULUS COMPARISON
+\begin{center}
+\includegraphics[width=.94\linewidth]{mask_annulus_errors.png}
+\end{center}
+% END MASK ANNULUS COMPARISON
+
+\guidenote{Measured-mask forward calculation followed by circular-hole inversion. Colours are logarithmic; the lowest colour includes errors below \(0.001^\circ\). The heatmaps sample \(\theta=0.5\)--\(89.5^\circ\) in \(1^\circ\) steps and \(\varphi=2.5\)--\(357.5^\circ\) in \(5^\circ\) steps. The table uses the finer grid \(\theta=1\)--\(90^\circ\) in \(0.25^\circ\) steps and \(\varphi=0\)--\(358^\circ\) in \(2^\circ\) steps. The circular outer pupil is integrated directly, so its pixelated image boundary is not counted as a hole irregularity.}
+
+\end{document}

@@ -1,6 +1,7 @@
 from collections import deque
 import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import textwrap
 import threading
 from types import SimpleNamespace
 import unittest
+import warnings
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -158,7 +160,8 @@ class GuiStartupTests(unittest.TestCase):
                             player = live_gui.BasicVideoPlayer(root)
                             root.update_idletasks()
                             root.update()
-                            self.assertEqual(len(player._notebook.tabs()), 4)
+                            self.assertEqual(len(player._notebook.tabs()), 3)
+                            self.assertFalse(hasattr(player, "_stationary_tab"))
                             self.assertFalse(player._live_running)
                             self.assertFalse(player._spotrec_running)
                             self.assertIsNone(player._live_controller)
@@ -168,7 +171,6 @@ class GuiStartupTests(unittest.TestCase):
                                 player._live_capture_exp_ms_var,
                                 player._fetch_exp_ms_var,
                                 player._spotrec_exp_ms_var,
-                                player._stationary_capture_max_exp_ms_var,
                             ):
                                 self.assertEqual(float(variable.get()), 1.2)
                             for variable in (
@@ -176,7 +178,6 @@ class GuiStartupTests(unittest.TestCase):
                                 player._live_capture_background_subtract_var,
                                 player._fetch_background_subtract_var,
                                 player._spotrec_background_subtract_var,
-                                player._stationary_capture_background_subtract_var,
                             ):
                                 self.assertFalse(variable.get())
                             self.assertFalse(player._live_background_subtract_enabled)
@@ -480,6 +481,13 @@ class ChannelConventionTests(unittest.TestCase):
         expected_msd = (lag_frames * (continuous[1]-continuous[0]))**2
         np.testing.assert_allclose(result['msd'], expected_msd, rtol=1e-10, atol=1e-14)
 
+    def test_cross_spectrum_fallback_preserves_scipy_handedness_sign(self):
+        t = np.arange(4096)/1024
+        x, y = np.cos(2*np.pi*64*t), np.sin(2*np.pi*64*t)
+        freq, cross = live_gui._csd_fallback(x, y, 1024, 256, 128)
+        self.assertLess(cross.imag[freq == 64][0], 0)
+        self.assertGreater(cross.imag[freq == -64][0], 0)
+
     def test_angle_bounds_agree_with_sensor_and_live(self):
         result = self.angle_app._xy_phi_from_gray_bounds(self.frame, (0, 4, 0, 4))
         np.testing.assert_allclose(result, self.expected, atol=1e-6)
@@ -673,6 +681,7 @@ class IntensityLifecycleTests(unittest.TestCase):
 
     def test_intensity_distribution_export_keeps_acquisition_metadata(self):
         self.load_intensity_stack()
+        self.player._intensity_window_var.set("All")
         result, metadata = self.player._intensity_distribution_data()
         path = Path.cwd() / "orientation.npz"
         with patch.object(live_gui.filedialog, "asksaveasfilename", return_value=str(path)):
@@ -690,6 +699,100 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.player._open_intensity_distribution()
         self.root.update_idletasks()
         self.assertIsNotNone(self.player._intensity_distribution_window)
+        self.errors.assert_not_called()
+
+    def test_spot_variation_summary_is_descriptive_and_clears_on_close(self):
+        self.load_intensity_stack()
+        centers = list(self.player._spot_centers)
+        xy = list(self.player._spot_xy_series[0])
+        summary = live_gui.recording_diagnostics.xy_summary(xy)
+        self.assertLess(summary['r_mean'], .35)  # Legacy stationary threshold rejected this.
+        for mode in ('Intensity', 'Time variation'):
+            self.player._analysis_detection_mode = mode
+            self.player._update_spot_view()
+            label = self.player._spot_variation_var.get()
+            self.assertIn('5/5 finite X/Y samples', label)
+            self.assertIn(f"mean r {summary['r_mean']:.3f}", label)
+            self.assertIn('r SD 0.000', label)
+            self.assertEqual(self.player._spot_centers, centers)
+            self.assertEqual(self.player._spot_xy_series[0], xy)
+        self.player._close_video()
+        self.assertEqual(self.player._spot_variation_var.get(), 'No spot selected.')
+        self.errors.assert_not_called()
+
+    def load_moving_stack(self, moving=True):
+        from test_moving_spots import movie
+        frames, _, pose = movie(moving_sample=moving)
+        path = Path.cwd() / 'moving.npy'
+        np.save(path, frames)
+        path.with_suffix('.json').write_text(json.dumps({
+            'actual': {'fps': 50, 'phase_marker_appended': False},
+            'background': {'background_subtracted': False},
+            'roi': {'OffsetX': 1, 'OffsetY': 3}}))
+        self.player._detection_mode_var.set(live_gui.moving_spots.MODE_NAME)
+        self.assertTrue(self.player._load_npy_source(str(path)))
+        self.player.decode_thread.join(10)
+        self.player.recon_thread.join(10)
+        self.assertFalse(self.player.recon_thread.is_alive())
+        while not self.player._ui_queue.empty():
+            callback, args, kwargs = self.player._ui_queue.get_nowait()
+            callback(*args, **kwargs)
+        return path, frames, pose
+
+    def test_moving_mode_uses_tracked_native_apertures_and_exports_provenance(self):
+        path, frames, pose = self.load_moving_stack()
+        p = self.player
+        moving = p._moving_result
+        self.assertTrue(moving['reliable'], moving['message'])
+        self.assertTrue(p._analysis_finished)
+        self.assertTrue(p._dog_k_entry.instate(['disabled']))
+        self.assertTrue(p._add_spot_btn.instate(['disabled']))
+        self.assertTrue(p._remove_spot_btn.instate(['disabled']))
+        self.assertGreaterEqual(len(p._spot_centers), 16)
+        np.testing.assert_array_equal(p._intensity_channels, moving['channels'][:, moving['selected_indices']])
+        result, metadata = p._intensity_distribution_data()
+        self.assertTrue(metadata['raw_clipping_verified'])
+        self.assertEqual(metadata['sensor_origin'], [1, 3])
+        self.assertEqual(metadata['moving_settings']['min_frames'], 5)
+        self.assertIn('translation', metadata['detector'])
+        self.assertEqual(result['directions'].shape[0], len(frames))
+        p._open_moving_inspector()
+        self.root.update_idletasks()
+        self.assertIsNotNone(p._moving_window)
+        # Stored moving-stage coordinates must not silently target a live capture.
+        self.assertIsNone(p._get_selected_spot_center(tracked=False))
+        from polarcam.live.moving_spot_view import save_tracks
+        exported = Path.cwd() / 'tracks.npz'
+        save_tracks(exported, moving, path, 50)
+        with np.load(exported) as saved:
+            np.testing.assert_array_equal(saved['pose'], moving['pose'])
+            self.assertEqual(json.loads(saved['metadata_json'].item())['settings']['k'], 1)
+        output = Path.cwd() / 'orientations.npz'
+        with patch.object(live_gui.filedialog, 'asksaveasfilename', return_value=str(output)):
+            p._save_intensity_distribution(result, metadata)
+        with np.load(output) as saved:
+            np.testing.assert_array_equal(saved['channels'], p._intensity_channels)
+            np.testing.assert_array_equal(saved['stage_pose'], moving['pose'])
+            np.testing.assert_array_equal(saved['reference_frame'], frames[0])
+            self.assertNotIn('mean_frame', saved)
+        p._close_video()
+        self.assertIsNone(p._moving_window)
+        self.assertIsNone(p._moving_result)
+        self.errors.assert_not_called()
+
+    def test_moving_mode_refuses_unsupported_stage_path_and_resets_on_mode_change(self):
+        self.load_moving_stack(moving=False)
+        self.assertFalse(self.player._moving_result['reliable'])
+        self.assertEqual(len(self.player._spot_centers), 0)
+        with self.assertRaisesRegex(ValueError, 'No orientation statistics'):
+            self.player._intensity_distribution_data()
+        self.player._open_moving_inspector()  # Diagnostics remain accessible after failure.
+        self.assertIsNotNone(self.player._moving_window)
+        self.player._close_video()
+        self.load_intensity_stack()
+        self.assertIsNone(self.player._moving_result)
+        self.assertFalse(self.player._dog_k_entry.instate(['disabled']))
+        self.assertEqual(len(self.player._spot_centers), 1)
         self.errors.assert_not_called()
 
     def test_distribution_vetoes_any_raw_clipped_pixel_in_the_whole_rod(self):
@@ -711,7 +814,32 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.player._source_recording_metadata[0]["background"]["background_subtracted"] = True
         result, metadata = self.player._intensity_distribution_data()
         self.assertFalse(metadata["raw_clipping_verified"])
-        self.assertEqual(result["theta_counts"].sum(), 1)
+        self.assertEqual(result["theta_counts"].sum(), 5)
+
+    def test_frame_toggle_defaults_to_unaveraged_and_ignores_average_space(self):
+        self.load_intensity_stack(blank_frame=True)
+        self.assertEqual(self.player._intensity_window_var.get(), "1")
+        self.assertIn("disabled", self.player._intensity_average_combo.state())
+        expected, metadata = self.player._intensity_distribution_data()
+        self.assertEqual(metadata["averaging"], "None (individual frames)")
+        self.assertEqual(metadata["frame_mode"], "each")
+        self.assertEqual(expected["directions"].shape, (5, 1, 3))
+        self.assertTrue(np.isnan(expected["directions"][2]).all())
+        xy_before = np.array(self.player._spot_xy_series)
+        for method in intensity_spots.AVERAGING_METHODS:
+            self.player._intensity_average_var.set(method)
+            result, _ = self.player._intensity_distribution_data()
+            np.testing.assert_allclose(result["directions"], expected["directions"], equal_nan=True)
+        self.player._intensity_window_var.set("All")
+        self.assertNotIn("disabled", self.player._intensity_average_combo.state())
+        self.assertIn("readonly", self.player._intensity_average_combo.state())
+        result, metadata = self.player._intensity_distribution_data()
+        self.assertEqual(result["directions"].shape, (1, 1, 3))
+        self.assertEqual(metadata["averaging"], "Four intensities")
+        self.assertEqual(result["valid_counts"][0, 0], 4)
+        self.player._intensity_window_var.set("1")
+        self.assertIn("disabled", self.player._intensity_average_combo.state())
+        np.testing.assert_allclose(self.player._spot_xy_series, xy_before, equal_nan=True)
 
     def test_theta_plot_matches_per_frame_distribution_for_both_models(self):
         self.load_intensity_stack(blank_frame=True)
@@ -831,6 +959,7 @@ class IntensityLifecycleTests(unittest.TestCase):
 
     def test_intensity_blank_frame_remains_invalid_without_crashing_plots(self):
         self.load_intensity_stack(blank_frame=True)
+        self.player._intensity_window_var.set("All")
         result, _ = self.player._intensity_distribution_data()
         self.assertEqual(result["valid_counts"][0, 0], 4)
         self.assertTrue(np.isfinite(result["directions"]).all())
@@ -848,13 +977,12 @@ class IntensityLifecycleTests(unittest.TestCase):
             self.player._live_background_subtract_var.set(True)
             self.player._on_live_background_toggle()
         for variable in (self.player._fetch_background_subtract_var,
-                         self.player._spotrec_background_subtract_var,
-                         self.player._stationary_capture_background_subtract_var):
+                         self.player._spotrec_background_subtract_var):
             self.assertTrue(variable.get())
         self.player._spotrec_background_subtract_var.set(False)
         self.assertFalse(self.player._fetch_background_subtract_var.get())
         self.assertTrue(self.player._live_background_subtract_var.get())
-        self.assertFalse((self.player._stationary_dataset_root_dir() / "pending").exists())
+        self.assertFalse((self.player._session_dir() / "stationary").exists())
 
     def test_interference_unknown_is_not_inferred_from_sound_checkbox(self):
         self.player._sound_on_var.set(True)
@@ -881,27 +1009,37 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.assertFalse(saved["background"]["background_subtracted"])
         self.assertEqual(saved["actual"]["frames"], 2)
 
-    def test_save_copy_keeps_raw_brightness_diagnostic(self):
+    def test_clear_spot_plots_keeps_recording_and_companions(self):
         source = Path.cwd() / "original.npy"
         raw = np.array([[4095, 1000], [2000, 3000]], dtype=np.uint16)
-        saved = raw - 1000
-        np.save(source, saved[None])
+        np.save(source, raw[None])
         diagnostic = save_raw_peak(source, raw, 1)
-        source.with_suffix(".json").write_text(json.dumps({
-            "background": {"background_subtracted": True},
-            "fetch_frames_output": {"raw_peak": diagnostic}}))
+        source.with_suffix(".json").write_text(json.dumps({"actual": {"raw_peak": diagnostic}}))
+        files = [source, source.with_suffix(".json"), source.parent / diagnostic["path"]]
+        before = {path: path.read_bytes() for path in files}
         self.player._spotrec_tmp_path = source
-        dest = Path.cwd() / "copied" / "gold.npy"
-        dest.parent.mkdir()
-        with patch.object(live_gui.filedialog, "asksaveasfilename", return_value=str(dest)):
-            self.player._spotrec_save()
-        metadata = json.loads(dest.with_suffix(".json").read_text())
-        peak, _, reliable, _ = brightness_source(dest, metadata, saved, 1)
-        self.assertTrue(reliable)
-        np.testing.assert_array_equal(peak, raw)
-        self.assertEqual(metadata["npy_file"], "gold.npy")
-        self.assertTrue(source.exists())
+        self.player._spotrec_xy_series = [(0.2, 0.1)]
+        self.player._spotrec_phi_series = [0.2]
+        self.player._spotrec_intensity_series = [100.]
+        self.player._spotrec_discard()
+        self.assertIsNone(self.player._spotrec_tmp_path)
+        self.assertEqual(self.player._spotrec_xy_series, [])
+        self.assertEqual(self.player._spotrec_intensity_series, [])
+        self.assertEqual({path: path.read_bytes() for path in files}, before)
+        self.assertIn("saved file kept", self.player._spotrec_status_var.get())
         self.errors.assert_not_called()
+
+    def test_unused_stationary_directory_is_not_created_by_labels(self):
+        root = self.player._session_dir() / "stationary"
+        self.player._refresh_save_dir_labels()
+        self.assertFalse(root.exists())
+        self.assertTrue(self.player._spotrec_save_dir().exists())
+        # Existing legacy recordings remain untouched by the same refresh.
+        root.mkdir()
+        marker = root / "existing.json"
+        marker.write_text('{"legacy": true}')
+        self.player._refresh_save_dir_labels()
+        self.assertEqual(marker.read_text(), '{"legacy": true}')
 
     def test_stop_button_closes_roi_camera_before_restarting_live(self):
         analyser = self.start_analyser()
@@ -936,6 +1074,57 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.assertIn("No device found", self.player._live_status_var.get())
         self.assertEqual(live.cam.error.callbacks, [])
         live.close.assert_called_once()
+
+    def test_failed_live_open_preserves_error_without_pyside_disconnect_warning(self):
+        from PySide6.QtCore import QObject, Signal
+
+        class CameraSignals(QObject):
+            frame = Signal(object)
+            error = Signal(str)
+
+        reason = "ids_peak import failed: No module named 'ids_peak'"
+        for failure_kind in ("signal", "exception"):
+            with self.subTest(failure_kind=failure_kind):
+                controller = self.make_controller()
+                controller.cam = CameraSignals()
+                if failure_kind == "signal":
+                    controller.open.side_effect = lambda: controller.cam.error.emit(reason)
+                else:
+                    controller.open.side_effect = RuntimeError(reason)
+                terminal = io.StringIO()
+                with patch(f"{fetch_frames.Controller.__module__}.Controller", return_value=controller):
+                    with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stderr(terminal):
+                        warnings.simplefilter("always", RuntimeWarning)
+                        self.player._start_live_feed()
+                        self.assertFalse(self.player._live_running)
+                        self.assertIsNone(self.player._live_controller)
+                        self.assertIn(reason, self.player._live_status_var.get())
+                        self.assertIn(reason, terminal.getvalue())
+                        controller.start.assert_not_called()
+                        controller.close.assert_called_once()
+                        self.player._stop_live_feed()
+                        # Repeated stop and a later successful start must also be safe.
+                        controller.open.side_effect = None
+                        self.player._start_live_feed()
+                        self.assertTrue(self.player._live_running)
+                        self.player._stop_live_feed()
+                        self.player._stop_live_feed()
+                    self.assertEqual([str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)], [])
+                self.assertEqual(self.player._live_connections, [])
+
+    def test_failed_frame_connection_only_disconnects_installed_error_callback(self):
+        controller = self.make_controller()
+        controller.cam.frame.connect = Mock(side_effect=RuntimeError("frame connection failed"))
+        controller.cam.frame.disconnect = Mock(wraps=controller.cam.frame.disconnect)
+        with patch(f"{fetch_frames.Controller.__module__}.Controller", return_value=controller):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.player._start_live_feed()
+        controller.cam.frame.disconnect.assert_not_called()
+        self.assertEqual(controller.cam.error.callbacks, [])
+        self.assertIn("frame connection failed", self.player._live_status_var.get())
+        self.assertFalse(self.player._live_running)
+        controller.stop.assert_called_once()
+        controller.close.assert_called_once()
 
     def test_live_preview_discards_stale_frames_before_background_processing(self):
         self.player._start_live_feed()
@@ -994,6 +1183,65 @@ class IntensityLifecycleTests(unittest.TestCase):
             previous_image = str(image)
             expected = round(value * 255 / 4095)
             self.assertEqual(self.player._live_mag_max_var.get(), f"Magnifier max pixel: {expected}")
+
+    def test_preview_xy_is_native_precision_and_roi_box_updates_without_analyser(self):
+        self.root.geometry("1360x960")
+        self.root.deiconify()
+        self.root.update()
+        self.player._start_live_feed()
+        self.player._live_display_stretch_enabled = True
+        frame = np.tile(np.array([[801, 751], [1249, 1199]], dtype=np.uint16), (32, 32))
+        original = frame.copy()
+        self.controllers[-1].cam.frame.emit(frame)
+        with patch.object(self.root, "after", return_value=None):
+            self.player._live_tick()
+        np.testing.assert_allclose(self.player._live_xy_series[-1], [.199, -.249])
+        np.testing.assert_array_equal(frame, original)
+        magnifier = np.asarray(live_gui.ImageTk.getimage(self.player._live_zoom_label.image))
+        self.assertTrue(np.any(np.all(magnifier[:, :, :3] == [0, 220, 255], axis=2)))
+        self.assertFalse(self.player._live_intensity_running)
+        self.player._spotrec_size_var.set("26")
+        self.assertEqual(self.player._live_capture_roi_var.get(), "26")
+        self.assertEqual(self.player._live_roi_bounds(frame.shape, (32, 32)), (18, 18, 44, 44))
+        self.assertEqual(self.player._live_xy_series, [])
+        self.player._live_capture_roi_var.set("30")
+        self.assertEqual(self.player._spotrec_size_var.get(), "30")
+
+    def test_background_capture_releases_analyser_and_blocks_competing_starts(self):
+        analyser = self.start_analyser()
+        with patch.object(live_gui.threading, "Thread") as worker:
+            self.player._capture_background_profile_from_live_settings()
+        analyser.close.assert_called_once()
+        self.assertFalse(self.player._live_intensity_running)
+        self.assertFalse(self.player._live_running)
+        self.assertTrue(self.player._live_capture_running)
+        worker.return_value.start.assert_called_once()
+        self.assertIn("6 s", self.player._live_capture_status_var.get())
+        self.assertIn("disabled", self.player._live_intensity_start_btn.state())
+        self.player._start_live_feed()
+        with patch.object(live_gui.messagebox, "showinfo"):
+            self.player._start_live_intensity_analysis()
+            with patch.object(live_gui.subprocess, "Popen") as recorder:
+                self.player._start_spotrec()
+            recorder.assert_not_called()
+            with patch.object(live_gui.threading, "Thread") as frame_capture:
+                self.player._on_fetch_frames()
+            frame_capture.assert_not_called()
+        self.assertEqual(len(self.controllers), 1)
+        self.player._finish_background_capture()
+        self.assertFalse(self.player._live_capture_running)
+        self.assertTrue(self.player._live_running)
+        self.assertEqual(len(self.controllers), 2)
+
+    def test_live_spot_routes_to_only_spot_recording_tab(self):
+        with patch.object(live_gui.subprocess, "Popen") as capture:
+            self.player._use_live_spot()
+        capture.assert_not_called()
+        self.assertEqual(self.player._notebook.select(), str(self.player._spotrec_tab))
+        self.assertFalse(self.player._spotrec_running)
+        visible = [self.player._notebook.tab(tab, "text") for tab in self.player._notebook.tabs()
+                   if self.player._notebook.tab(tab, "state") != "hidden"]
+        self.assertEqual(visible, ["Live view", "Spot detection", "Spot recording"])
 
     def test_internal_stop_does_not_restart_camera(self):
         self.start_analyser()
@@ -1131,6 +1379,162 @@ class IntensityLifecycleTests(unittest.TestCase):
         for line,expected in zip(self.player._live_xy_trace_lines,(.199,-.2495)):
             self.assertAlmostEqual(line.get_ydata()[-1],expected)
 
+    def test_analyser_scatter_uses_native_roi_channels_and_handles_dark_frames(self):
+        analyser = self.start_analyser()
+        # The ROI is aligned to (24,24): its top-left analyser is I90.
+        frame = np.tile(np.array([[100, 700], [300, 900]], dtype=np.uint16), (7, 7))
+        self.player._live_display_stretch_enabled = True
+        analyser.cam.frame_timed.emit(frame, 100.0)
+        analyser.cam.frame_timed.emit(np.zeros_like(frame), 100.1)
+        self.player._live_trace_mode_var.set("XY scatter")
+        with patch.object(self.player, "_make_xy_scatter_image", wraps=self.player._make_xy_scatter_image) as plot:
+            self.player._live_render_intensity_plot(force=True)
+            np.testing.assert_allclose(plot.call_args.args[0], [[.8, .4]])
+        self.assertEqual(self.player._live_intensity_buffer[0][1], 500.0)
+        self.assertIn("1 valid XY", self.player._live_intensity_status_var.get())
+        self.assertEqual(self.player._live_analyser_timing_var.get(), "Actual FPS: 800.0")
+
+    def test_analyser_histogram_is_current_roi_before_display_stretch(self):
+        self.start_analyser()
+        self.player._live_hist_visible_var.set(True)
+        self.player._live_display_stretch_enabled = True
+        self.player._live_display_stretch_lo_var.set(30)
+        self.player._live_display_stretch_hi_var.set(60)
+        pixels = np.full((14, 14), 50, dtype=np.uint8)
+        self.player._live_update_intensity_preview(pixels)
+        np.testing.assert_array_equal(self.player._live_hist_pixels, pixels)
+        self.assertEqual(self.player._live_hist_scope_var.get(), "Analysed ROI")
+        self.assertIsNotNone(self.player._live_hist_ref)
+
+    def test_analyser_fps_apply_only_restarts_running_analyser(self):
+        button = self.player._live_analyser_apply_btn
+        self.assertTrue(button.instate(["disabled"]))
+        self.player._live_capture_fps_var.set("500")
+        button.invoke()
+        self.assertEqual(self.controllers, [])
+        first = self.start_analyser()
+        first.set_timing.assert_called_with(500.0, 1.2)
+        self.assertTrue(button.instate(["!disabled"]))
+        self.player._live_capture_fps_var.set("600")
+        button.invoke()
+        first.close.assert_called_once()
+        self.controllers[-1].set_timing.assert_called_with(600.0, 1.2)
+        self.player._stop_live_intensity_analysis()
+        self.assertTrue(button.instate(["disabled"]))
+
+    def test_spot_preview_click_moves_shared_centre_but_cannot_move_active_capture(self):
+        self.player._set_selected_center_override((32.0, 32.0), source="manual live")
+        self.player._live_running = True
+        self.player._spotrec_update_preview()
+        origin = self.player._spotrec_preview_origin
+        scale = self.player._spotrec_preview_display_scale
+        self.player._on_spotrec_preview_click(SimpleNamespace(x=(36-origin[0])*scale, y=(29-origin[1])*scale))
+        self.assertEqual(self.player._get_selected_spot_center(False), (36.0, 29.0))
+        self.assertEqual(self.player._live_zoom_center, (36.0, 29.0))
+        self.assertEqual(self.player._spotrec_center_offset, (0, 0))
+        self.player._spotrec_running = True
+        self.player._on_spotrec_preview_click(SimpleNamespace(x=0, y=0))
+        self.assertEqual(self.player._live_zoom_center, (36.0, 29.0))
+        self.assertIn("Stop recording", self.player._spotrec_status_var.get())
+        self.player._spotrec_running = False
+
+    def test_recording_preview_readback_and_crop_follow_actual_hardware_roi(self):
+        self.player._set_selected_center_override((32.0, 32.0), source="manual live")
+        self.player._spotrec_roi_meta = dict(x=24, y=24, cx=32.0, cy=32.0, w=14, h=14, win_raw=14)
+        self.player._spotrec_running = True
+        self.addCleanup(setattr, self.player, "_spotrec_running", False)
+        self.player._spotrec_preview_path = Path.cwd() / "preview.npy"
+        native = np.arange(14*256, dtype=np.uint16).reshape(14, 256)
+        np.save(self.player._spotrec_preview_path, native)
+        self.player._spotrec_preview_path.with_suffix(".json").write_text(json.dumps({
+            "actual_fps": 798.79, "count": 100,
+            "roi": {"OffsetX": 22, "OffsetY": 26, "Width": 256, "Height": 14},
+        }))
+        # Avoid a real tab-change callback; test just the preview's recorder IPC.
+        with patch.object(self.player._notebook, "select", return_value=str(self.player._spotrec_tab)):
+            with patch.object(live_gui.detect_spinners, "to_u8_preview", wraps=live_gui.detect_spinners.to_u8_preview) as preview:
+                self.player._spotrec_preview_tick()
+        self.assertAlmostEqual(self.player._spotrec_actual_fps, 798.79)
+        self.assertIn("798.8", self.player._spotrec_timing_var.get())
+        self.assertEqual(self.player._spotrec_fps_var.get(), "2000")
+        self.assertIn("256 × 14", self.player._spotrec_roi_info_var.get())
+        self.assertIn("frames=100", self.player._spotrec_status_var.get())
+        self.assertIsNone(self.player._spotrec_preview_origin)
+        self.assertEqual(self.player._spotrec_preview_label.image.width(), 300)
+        # Analysis uses cx-x=10, cy-y=6: x=3..17, y=0..13 (edge-clipped).
+        np.testing.assert_array_equal(preview.call_args.args[0], native[:13, 3:17])
+        expected = self.player._xy_phi_stats_from_raw_window(native[:13, 3:17], origin_x=3, origin_y=0)
+        actual = self.player._spotrec_compute_xy_phi(native)
+        np.testing.assert_allclose(actual, expected[:3])
+        # Editing the next ROI must not redraw the current recording from a full frame.
+        with patch.object(self.player, "_spotrec_update_preview") as redraw:
+            self.player._spotrec_size_var.set("26")
+        redraw.assert_not_called()
+
+    def test_stopping_recording_keeps_camera_guard_until_child_exits(self):
+        self.player._spotrec_running = True
+        self.player._spotrec_proc = Mock()
+        stop_flag = Path.cwd() / "recording.stop"
+        self.player._spotrec_stop_flag = stop_flag
+        self.player._spotrec_proc.returncode = 1
+        def finish_child():
+            self.assertEqual(stop_flag.read_text(), "stop")
+            return "", "Recorder failed"
+        self.player._spotrec_proc.communicate.side_effect = finish_child
+        self.addCleanup(setattr, self.player, "_spotrec_proc", None)
+        with patch.object(live_gui.threading, "Thread") as thread:
+            self.player._stop_spotrec()
+            self.assertTrue(stop_flag.exists())
+            self.assertFalse(self.player._spotrec_running)
+            self.assertIsNotNone(self.player._spotrec_proc)
+            self.player._start_live_feed()
+            self.player._start_spotrec()
+            self.player._stop_spotrec()
+        self.assertEqual(self.controllers, [])
+        thread.assert_called_once()
+        thread.call_args.kwargs["target"]()
+        self.assertFalse(stop_flag.exists())
+        self.assertIsNone(self.player._spotrec_stop_flag)
+
+    def test_recording_intensity_uses_analysis_roi_and_dark_frames_have_no_angle(self):
+        self.player._spotrec_roi_meta = dict(x=22, y=26, cx=32., cy=32., w=256, h=14, win_raw=14)
+        frame = np.full((14, 256), 4095, dtype=np.uint16)
+        frame[:13, 3:17] = 1000
+        x, y, phi, intensity = self.player._spotrec_measure_frame(frame)
+        self.assertEqual(intensity, 1000)
+        self.assertEqual((x, y), (0, 0))
+        dark = self.player._spotrec_measure_frame(np.zeros_like(frame))
+        self.assertTrue(np.isnan(dark[:3]).all())
+        self.assertEqual(dark[3], 0)
+
+    def test_recording_plot_grid_has_nine_labelled_panels_and_clears_on_close(self):
+        self.player._spotrec_xy_series = [(.2, .3)]*100
+        self.player._spotrec_intensity_series = [1000]*100
+        self.player._spotrec_actual_fps = 800
+        self.player._spotrec_tmp_path = Path('saved.npy')
+        self.player._spotrec_refresh_plots()
+        self.assertEqual(len(self.player._spotrec_plot_refs), 9)
+        self.assertIn('800.000 FPS', self.player._spotrec_plot_info_var.get())
+        self.assertIn('water', self.player._spotrec_plot_info_var.get())
+        self.player._spotrec_discard()
+        self.assertEqual(self.player._spotrec_plot_refs, {})
+        self.assertTrue(all(not label.cget('image') for label in self.player._spotrec_plot_labels.values()))
+
+    def test_paused_full_view_cannot_move_analyser_selection_and_record_keeps_roi(self):
+        self.player._live_capture_roi_var.set("26")
+        self.start_analyser()
+        self.player._live_disp_offset = (0, 0)
+        self.player._live_disp_scale = 1
+        self.player._on_live_click(SimpleNamespace(x=10, y=12))
+        self.assertEqual(self.player._live_zoom_center, (32.0, 32.0))
+        self.assertIn("Stop the analyser", self.player.bottom_var.get())
+        self.player._use_live_spot()
+        self.player._on_tab_changed()
+        self.assertEqual(self.player._spotrec_size_var.get(), "26")
+        self.assertEqual(self.player._get_selected_spot_center(tracked=False), (32.0, 32.0))
+        self.assertFalse(self.player._live_intensity_running)
+        self.assertFalse(self.player._spotrec_running)
+
     def emit_tuning_trial(self, analyser, kind, amplitude, start):
         self.player._intensity_tuning_duration_var.set("6")
         self.player._intensity_tuning_label_var.set(kind)
@@ -1200,10 +1604,18 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.assertEqual(self.player._intensity_tuning_reference_var.get(), "Reference: -")
 
     def test_live_sidebar_can_scroll_to_analyser_controls(self):
-        self.root.geometry("1600x1000")
+        self.root.geometry("1360x800")
         self.root.deiconify()
         self.root.update()
         canvas = self.player._live_controls_canvas
+        canvas.yview_moveto(0.0)
+        self.player._live_zoom_label.event_generate("<MouseWheel>", delta=-120)
+        self.root.update()
+        self.assertGreater(canvas.yview()[0], 0.0)
+        before = canvas.yview()
+        self.player._live_img_label.event_generate("<MouseWheel>", delta=-120)
+        self.root.update()
+        self.assertEqual(canvas.yview(), before)
         canvas.yview_moveto(1.0)
         self.root.update()
         button = self.player._live_intensity_start_btn
@@ -1445,10 +1857,12 @@ class CaptureReliabilityTests(unittest.TestCase):
             self.assertEqual(signal.callbacks, [])
 
     def test_open_error_fails_without_starting_acquisition(self):
+        self.camera.frame.disconnect = Mock(wraps=self.camera.frame.disconnect)
         self.controller.open.side_effect = lambda: self.camera.error.emit("No device found!")
         with self.assertRaisesRegex(RuntimeError, "No device found"):
             self.capture()
         self.controller.start.assert_not_called()
+        self.camera.frame.disconnect.assert_not_called()
         self.assert_cleaned_up()
 
     def test_no_frames_times_out(self):
@@ -1478,6 +1892,10 @@ class CaptureReliabilityTests(unittest.TestCase):
         preview = np.load(preview_path, allow_pickle=False)
         self.assertEqual(preview.dtype, np.uint16)
         np.testing.assert_array_equal(preview, np.full((8, 8), 1001, dtype=np.uint16))
+        readback = json.loads(preview_path.with_suffix(".json").read_text())
+        self.assertEqual(readback["actual_fps"], 77.0)
+        self.assertEqual(readback["count"], 2)
+        self.assertEqual(readback["roi"]["Width"], 8)
         self.assertEqual(stack.dtype, np.uint16)
         self.assertEqual(stack.shape, (3, 8, 8))
         np.testing.assert_array_equal(stack[:, 0, 0], [1000, 1001, 1])
@@ -1543,10 +1961,15 @@ class CaptureReliabilityTests(unittest.TestCase):
 
     def test_stop_flag_finishes_a_partial_recording(self):
         self.frames.extend(np.full((8, 8), value, dtype=np.uint16) for value in (100, 101))
-        stop_flag = Mock()
-        stop_flag.exists.side_effect = lambda: self.started and not self.frames
-        _, _, count, _ = self.capture(stop_flag=stop_flag)
+        stop_flag = Path(self.directory.name) / "recording.stop"
+        def request_stop():
+            if self.started and not self.frames:
+                stop_flag.write_text("stop")
+        self.on_poll = request_stop
+        path, _, count, _ = self.capture(stop_flag=stop_flag)
         self.assertEqual(count, 1)
+        self.assertTrue(path.exists())
+        self.assertFalse(stop_flag.exists())
         self.assert_cleaned_up()
 
     def test_invalid_timeout_is_rejected_before_opening_camera(self):

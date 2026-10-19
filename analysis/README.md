@@ -3,6 +3,11 @@
 Each dated directory is a distinct analysis snapshot; do not merge their scientific
 assumptions simply to reduce the number of folders.
 
+- [APD recording analysis draft](apd_recording_analysis/APD_recording_analysis.ipynb):
+  one reusable workflow for TDMS recordings, using the shared optical model.
+  Starts with Hugh's file 1; includes calibration checks, native distributions,
+  orientation geometry, time zooms and exploratory dynamics. The local
+  `apd_recording_analysis/preview.html` shows the executed draft.
 - `analysis_2026-10-06_firstpass`: original broad acquisition/background audit.
 - `analysis_2026-10-07_bg_theta_gallery`: October angle/background gallery.
 - `analysis_2026-10-07_october_consistency`: timing and interference-flag audit.
@@ -27,3 +32,8 @@ Recommended GitHub scope: application source + analysis source + these conventio
 Do not commit raw data, generated output or entire Python environments. Commit locally
 first; publishing is a separate step. Scientific calibration and hardware changes
 still require lab validation, regardless of Git status.
+
+The retired GUI's stationary-candidate criteria and reusable X/Y variation
+statistic are documented in
+[Stationary rods reference](../docs/stationary_workflow_reference.md).
+Use these as historical methods, not validated rod/hinge classifiers.

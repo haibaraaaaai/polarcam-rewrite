@@ -2,10 +2,14 @@
 
 Polarization-camera acquisition, spot inspection and offline nanorod analysis.
 This README describes the software, repository and analysis entry points.
-The root [Polarcam User Manual](Polarcam%20User%20Manual.docx) covers everyday
-operation: opening the program, illumination, stage controls, interference tuning,
-backgrounds, recording modes and saving measurements. It is an editable working
-manual based on Hugh Bowman's 9 September 2026 handover.
+Start with the [Polarcam recording guide](Polarcam%20Recording%20Guide%20Draft.docx):
+two pages of recording steps and three numbered screenshot maps for the current
+tabs. Labels L, D and R connect instructions to Live view, Spot detection and
+Spot recording. The screenshots use synthetic example data.
+The [controls reference](docs/gui_controls.md) explains optional analysis settings
+and plots. The older [Polarcam User Manual](Polarcam%20User%20Manual.docx) contains
+more setup background from Hugh Bowman's 9 September 2026 handover; its GUI labels
+may be outdated.
 
 **Current status:** camera-free GUI review and synthetic/fake-camera checks passed
 on 12 October 2026. Camera timing, gain readbacks, stage controls and recording
@@ -64,8 +68,8 @@ relative to the current working directory. File dialogs can select other locatio
 
 Data layout is described in [data/README.md](data/README.md), and analysis
 versioning in [analysis/README.md](analysis/README.md). Recordings default to
-`data/<experiment>/polarcam/YYYY-MM-DD/`, with `frames/`, `backgrounds/`, `spots/`
-and `stationary/` underneath. **Recording folder** changes this parent for every
+`data/<experiment>/polarcam/YYYY-MM-DD/`, with `frames/`, `backgrounds/`, and `spots/`
+underneath. Older sessions may also contain `stationary/`. **Recording folder** changes this parent for every
 capture type. Existing data are not moved.
 
 ## Recording controls
@@ -75,14 +79,14 @@ capture type. Existing data are not moved.
   live feed; new captures use the current values. Display stretch is separate.
 - Enter a **Filename label** such as `hinge_widefield` before capture. Frame stacks,
   backgrounds and spot captures append it to their timestamps; notes are saved
-  in JSON. Filenames remain unique. Spot recordings save automatically; **Save
-  copy** makes another copy, and **Close recording** only closes the loaded result.
+  in JSON. Filenames remain unique. Spot recordings save automatically; **Clear
+  plots (keep file)** clears the displayed result without deleting the recording.
 - Select/capture the appropriate background. Its source name and short hash are
   shown. Enabling live subtraction also enables the shared **Save with background
   subtraction** setting. Saving can still be switched off independently. Turning
   live subtraction off does not silently change the save choice. Used profiles
   are preserved in `backgrounds/used/`, and capture JSON records the exact hash.
-- Spot analysis counts all detected candidates before motion/shape filtering.
+- Frame-stack analysis counts all detected candidates before motion/shape filtering.
   Each spot contributes its brightest pixel over the measured frames and current
   extraction window. The fixed 0–255 scale maps Mono12 0–4095; it ignores display
   stretch. **250+** means near full scale (~4015 raw); **clipped** means 4095.
@@ -95,16 +99,76 @@ capture type. Existing data are not moved.
   program can add back the exact hash-verified integer background, including the
   sensor ROI offset. Zero-clipped pixels remain upper bounds; unverified or
   ambiguous backgrounds leave sensor clipping unknown.
-- The live **Time trace** selector offers intensity, X, Y, or **X + Y anisotropy**
-  together. Display reduction preserves extrema; measurements retain native samples.
+- **Display stretch** controls the full view and magnifier; it never changes saved
+  pixels. The optional **Pixel intensity histogram** counts pre-stretch pixels in
+  the magnified image (or the analysed ROI while the analyser runs), on a fixed
+  0–255 scale. It follows live background subtraction; it is not an r histogram.
+- The main tabs are **Live view**, **Spot detection** and **Spot recording**. The
+  obsolete **Stationary rods** tab and its separate acquisition code have been removed.
+  Existing recordings are retained; new spot recordings go to `spots/`.
+  Spot detection shows mean r, r SD and X/Y percentile spread as descriptive
+  statistics, without adding a stationary-rod filter. See the
+  [legacy method reference](docs/stationary_workflow_reference.md) for the old criteria
+  and their limitations.
+- **Moving sample (experimental)** in Spot detection links per-frame peaks along
+  a checked stage-translation path in a native NPY stack. Start with its separate
+  DoG k=1, five detected frames and 6-pixel matching tolerance. Inspect accepted
+  and rejected tracks before opening orientation distributions. Angles use the
+  original pixels at tracked positions, one exposure at a time by default;
+  unsupported stage motion blocks population statistics. This does not rebuild
+  the background. See the [controls and method reference](docs/gui_controls.md#moving-sample-experimental).
+- **Live XY** updates automatically from the selected ROI in the full-field preview,
+  using camera values before preview scaling or display stretch. These are preview
+  samples, not a high-speed recording. The cyan ROI outline is visible before the
+  analyser starts, and ROI width is shared with **Spot recording** in both directions.
+- **High-speed ROI analyser** provides intensity, X/Y time traces and **XY scatter**
+  from the same native ROI samples. Starting it pauses the full view; stopping
+  returns to live view. Actual FPS is shown separately from the request.
+  FPS request sits below Start/Stop; you can preset it while stopped, but **Apply**
+  is enabled only while the analyser runs. It does not change full-view preview FPS.
+  **Record this spot…** opens **Spot recording** with the selected centre and ROI;
+  the separate one-second magnifier-capture route has been removed.
+- **Spot recording** shows camera FPS readback during and after capture, separately
+  from the request. This is not a measured delivery/drop-rate statistic. Clicking
+  its preview before recording moves the shared Live-view magnifier centre; the ROI
+  is locked during capture. Hardware may enlarge the camera ROI (e.g. 14 × 14 to
+  256 × 14); both sizes are shown, and the preview enlarges the actual analysis
+  window. Saved frames still contain the whole acquired camera ROI.
+- After **Stop recording**, the scrollable plot grid shows XY, φ in degrees,
+  θ from the surface normal, r, mean ROI intensity, a selectable fluctuation
+  spectrum, signed XY PSD, handedness and angular MSD. All use individual
+  exposures and the same extraction window. Intensity is the mean saved pixel
+  value, displayed as `DN × 255/4095`; the title states whether BG was subtracted.
+  The water/glycerol selector uses the shared Fresnel/BFP/annular-hole θ model.
+  Above-limit r stays visible; invalid θ stays a gap. Saturation is not an
+  automatic exclusion in these inspection plots.
+- The spectrum selector offers φ, r, intensity, X or Y. Welch spectra use Hann
+  windows, 50% overlap and physical density units, without peak normalization.
+  φ is unwrapped modulo 180° within valid contiguous runs and linearly detrended
+  per segment; other signals have their segment mean removed. Window count and
+  frequency-bin spacing are shown. Steady rotation is better inspected in the
+  signed XY spectrum, whose frequency is twice ideal rod azimuth rotation frequency.
+- [The plot and control guide](docs/gui_controls.md) explains the plots
+  and sign conventions; these explanations are kept out of the recording controls. Angular MSD replaces the old yes/no Brownian label with
+  a curve and descriptive log-log slope over lags up to one quarter of the longest
+  valid run. Gaps are never compressed into adjacent exposures. The φ-only fit
+  does not establish a diffusion mechanism, 3D diffusion, or hinge opening in θ;
+  low r, noise, drift, confinement and exposure averaging can change its shape.
+  Spectrum conventions follow [SciPy Welch](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.welch.html)
+  and [CSD](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.csd.html).
+- **Capture background (6 s)** stops both live preview and the ROI analyser before
+  opening its recorder, and prevents competing starts until capture finishes.
+  Progress and errors appear beside the background controls. Full tracebacks remain
+  in the terminal; the GUI shows the immediate cause.
 - Live full-frame preview discards stale queued images before background correction
   and uses a fixed-scale lookup for camera pixels. This reduces catch-up lag without
   dropping frames from saved recordings or intensity diagnostics. Restart after
   updating, then retest capture-to-live transitions on the camera.
-- For frame-stack populations, choose **Intensity** detection, then **Theta /
-  projection**. The theta tab shows 5° counts and spherical-area-corrected density;
-  the sphere/projection tab is retained. **Frames / average = All** gives one mean
-  orientation per rod using the selected averaging method and theta model.
+- For frame-stack populations, choose **Intensity** detection, then **Show orientation distributions…**. The theta tab shows 5° counts and spherical-area-corrected density;
+  the sphere/projection tab is retained. **Each frame (1)** is the default and shows each frame separately, with the
+  averaging selector disabled. **All frames** gives one mean orientation per rod
+  using the selected averaging method and theta model. These controls affect the
+  distribution window; the selected-spot side plots remain individual-frame traces.
   Any clipped extraction pixel excludes the whole rod from these distributions;
   legacy files without raw clipping evidence are marked provisional. Save analysis
   exports the angles, bins, exclusions and settings alongside the original channels.
@@ -170,6 +234,10 @@ The TDMS utility retains an upstream machine-specific default; select your own
 file. See [interference methods](docs/interference.md) for the diagnostic analysis.
 The live application's distribution histogram and paper notebook plots use
 different density conventions; consult the manual and each analysis's methods.
+
+A camera-free [synthetic orientation demo](docs/gui_controls.md#try-the-synthetic-orientation-demo)
+compares known angles, motion, brightness and the three averaging methods. Generate it with
+`.venv/Scripts/python.exe scripts/simulate_intensity_orientation.py`.
 
 ## Development and validation
 

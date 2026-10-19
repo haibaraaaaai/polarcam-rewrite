@@ -42,9 +42,10 @@ import Detection_alg_offline as detect_spinners
 from pol_reconstruction import make_qu_reconstructor
 from polarcam.live.recording_io import read_recording_metadata, recording_fps, recording_phase_marker, strip_phase_marker
 from polarcam.live.intensity_tuning import IntensityDiagnostic, IntensityTuner, display_envelope, roi_channel_means
-from polarcam.live import intensity_spots
+from polarcam.live import intensity_spots, moving_spots
+from polarcam.live import recording_diagnostics
 from polarcam.optics import camera_theta_models, theta_from_radius
-from polarcam.live.acquisition_helpers import (preview_u8, capture_path, filename_label, brightness_source, spot_brightness, BRIGHTNESS_EDGES)
+from polarcam.live.acquisition_helpers import (preview_u8, capture_path, filename_label, brightness_source, moving_clipping_source, spot_brightness, BRIGHTNESS_EDGES)
 from polarcam.live.background_profiles import read_background_profile, save_active_background
 
 
@@ -53,6 +54,14 @@ def _dispatch_camera_events() -> None:
 
     QCoreApplication.sendPostedEvents(None, QEvent.Type.MetaCall)
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def _capture_error_message(output: str) -> str:
+    """Keep subprocess tracebacks in the terminal and a short cause in the GUI."""
+    details = str(output or "Capture failed.").strip()
+    print(details, file=sys.stderr)
+    lines = [line.strip() for line in details.splitlines() if line.strip()]
+    return lines[-1].removeprefix("RuntimeError: ") if lines else "Capture failed."
 
 
 def _append_timing_log(msg: str) -> None:
@@ -165,7 +174,7 @@ def _csd_fallback(
         seg_y = seg_y * win
         fft_x = np.fft.fft(seg_x, n=nperseg)
         fft_y = np.fft.fft(seg_y, n=nperseg)
-        c = (fft_x * np.conj(fft_y)) / scale
+        c = (np.conj(fft_x) * fft_y) / scale  # Same convention as scipy.signal.csd.
         acc = c if acc is None else (acc + c)
 
     pxy = acc / float(nseg)
@@ -272,41 +281,14 @@ class BasicVideoPlayer:
     BACKGROUNDS_DIRNAME = "backgrounds"
     DATASETS_ROOT_DIRNAME = "datasets"
     FLAT_FIELD_FILENAME = BACKGROUND_PROFILE_FILENAME
-    STATIONARY_R_MIN_DEFAULT = 0.35
-    STATIONARY_BRIGHT_MIN_DEFAULT = 20.0
-    STATIONARY_MOTION_MAX_DEFAULT = 0.12
-    STATIONARY_MIN_FRAMES = 8
     POL_VALID_BLOCK_SUM_MIN = 10.0
     POL_VALID_BLOCK_SUM_MAX = 500.0
-    STATIONARY_SEED_BRIGHT_PCT = 92.0
-    STATIONARY_SEED_MIN_AREA = 2
-    STATIONARY_MAX_CANDIDATES = 300
-    STATIONARY_REC_77_FPS_DEFAULT = 77.0
-    STATIONARY_REC_77_EXP_MS_DEFAULT = 1.2
-    STATIONARY_REC_77_DURATION_S_DEFAULT = 5.0
-    STATIONARY_REC_77_ROI_RAW_DEFAULT = 14
-    STATIONARY_REC_MAX_EXP_MS_DEFAULT = 1.2
-    STATIONARY_REC_MAX_DURATION_S_DEFAULT = 1.0
-    STATIONARY_REC_MAX_FPS_EST_DEFAULT = 1640.0
-    STATIONARY_REC_GAIN_DEFAULT = 1.0
-    STATIONARY_REC_MAX_ROI_RAW = 14
-    STATIONARY_REC_ALL_77_FPS = 77.0
-    STATIONARY_REC_ALL_77_EXP_MS = 1.2
-    STATIONARY_REC_ALL_77_DURATION_S = 5.0
-    STATIONARY_REC_ALL_77_ROI_RAW = 14
-    STATIONARY_REC_ALL_MAX_EXP_MS = 1.2
-    STATIONARY_REC_ALL_MAX_DURATION_S = 1.0
-    STATIONARY_REC_ALL_GAIN = 1.0
-    STATIONARY_REC_ALL_MAX_ROI_RAW = 14
-    LIVE_STATIONARY_CAPTURE_EXP_MS = 1.2
-    LIVE_STATIONARY_CAPTURE_GAIN_ANALOG = 1.0
-    LIVE_STATIONARY_CAPTURE_GAIN_DIGITAL = 1.0
-    LIVE_STATIONARY_CAPTURE_FPS_REQUEST = 1640.0
-    LIVE_STATIONARY_CAPTURE_FRAMES = 1640
-    LIVE_STATIONARY_CAPTURE_DURATION_S = 1.0
-    LIVE_STATIONARY_CAPTURE_ROI_RAW = 14
+    ROI_EXPOSURE_MS_DEFAULT = 1.2
+    ROI_SIZE_DEFAULT = 14
+    ROI_DIGITAL_GAIN_DEFAULT = 1.0
+    ROI_FPS_REQUEST_DEFAULT = 1640.0
+    ROI_CAPTURE_FRAMES_DEFAULT = 1640
     THETA_RECON_MODELS = camera_theta_models()
-    STATIONARY_DATASET_DIRNAME = "stationary rods 25nm 02072026"
     CAPTURE_DEFAULT_SAVE_DIRNAME = str(Path("datasets") / "attempt240nmsoundonbuffer")
     RECORDINGS_ROOT_DIRNAME = "recordings"
     RECORDINGS_WIDEFIELD_DIRNAME = "stationary rods 25nm 02072026"
@@ -450,7 +432,7 @@ class BasicVideoPlayer:
         return float(score)
 
     def _apply_ring_filter(self, force: bool = False) -> None:
-        if getattr(self, "_analysis_detection_mode", "Time variation") == "Intensity":
+        if getattr(self, "_analysis_detection_mode", "Time variation") != "Time variation":
             return
         # Final filter: keep only spots whose XY scatter is annulus-like.
         # IMPORTANT: do not hold the analysis lock while computing ring scores (can be slow and blocks UI).
@@ -789,6 +771,9 @@ class BasicVideoPlayer:
         )
 
     def _capture_background_profile_from_live_settings(self) -> None:
+        if self._spotrec_running or self._spotrec_proc is not None or self._fetch_busy:
+            messagebox.showinfo("Background capture", "Finish the current recording before capturing a background.")
+            return
         if getattr(self, "_live_capture_running", False):
             messagebox.showinfo("Background capture", "Wait for the current live capture to finish.")
             return
@@ -805,11 +790,12 @@ class BasicVideoPlayer:
                 return
             self._live_capture_running = True
         capture_seconds = 6.0
-        self._set_live_capture_busy(True)
         self._live_capture_status_var.set(
             f"Capturing {capture_seconds:.0f} s full-field background at max FPS..."
         )
+        self._stop_live_intensity_analysis()
         self._stop_live_feed()
+        self._set_live_capture_busy(True)
         sound_meta = self._sound_metadata()
 
         def _worker() -> None:
@@ -857,7 +843,7 @@ class BasicVideoPlayer:
                         f"Background capture did not stop cleanly after {capture_seconds:.0f} seconds."
                     )
                 if proc.returncode != 0:
-                    raise RuntimeError((stderr or stdout or "").strip() or "Background capture failed.")
+                    raise RuntimeError(_capture_error_message(stderr or stdout or "Background capture failed."))
                 payload = (stdout or "").strip().splitlines()
                 if not payload:
                     raise RuntimeError("Background capture returned no output.")
@@ -946,12 +932,16 @@ class BasicVideoPlayer:
                         stop_flag.unlink()
                 except Exception:
                     pass
-                self._ui_call(self._start_live_feed)
-                self._ui_call(self._set_live_capture_busy, False)
-                with self._live_capture_lock:
-                    self._live_capture_running = False
+                self._ui_call(self._finish_background_capture)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_background_capture(self) -> None:
+        with self._live_capture_lock:
+            self._live_capture_running = False
+        self._set_live_capture_busy(False)
+        if self._notebook.select() in (str(self._live_tab), str(self._spotrec_tab)):
+            self._start_live_feed(preserve_zoom=True)
 
     def _load_background_profile(self, base_dir: Optional[Path] = None) -> Optional[np.ndarray]:
         path = self._find_background_profile_path(base_dir=base_dir)
@@ -1317,6 +1307,9 @@ class BasicVideoPlayer:
     def _on_fetch_frames(self) -> None:
         if getattr(self, "_fetch_busy", False):
             return
+        if self._live_capture_running or self._spotrec_running or self._spotrec_proc is not None:
+            messagebox.showinfo("Spot detection", "Finish the current capture before recording a frame stack.")
+            return
 
         fps = self._parse_float(self._fetch_fps_var.get())
         exp_ms = self._parse_float(self._fetch_exp_ms_var.get())
@@ -1422,8 +1415,6 @@ class BasicVideoPlayer:
         self._spot_window_cache = []
         self._spot_window_cache_size = None
         self._spot_view_cache = []
-        self._stationary_candidates = []
-        self._stationary_idx = 0
         self._set_selected_center_override(None, source="analysis")
 
         # Clear decoded frame cache (AVI only; NPY isn't cached anyway).
@@ -1448,7 +1439,6 @@ class BasicVideoPlayer:
         self._background_profile = None
         self._background_profile_path = None
         self._reset_live_tracking(keep_shift=False)
-        self._update_stationary_view()
 
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -1461,6 +1451,15 @@ class BasicVideoPlayer:
         self._ui_pump_after_id = None
         self._sound_on_var = tk.BooleanVar(value=False)
         self._detection_mode_var = tk.StringVar(value="Time variation")
+        self._moving_min_frames_var = tk.StringVar(value="5")
+        self._moving_k_var = tk.StringVar(value="1")
+        self._moving_tolerance_var = tk.StringVar(value="6")
+        self._moving_positive_var = tk.BooleanVar(value=False)
+        self._moving_result = None
+        self._moving_window = None
+        self._moving_status_var = tk.StringVar(value="For a deliberately translated sample; NPY stacks only.")
+        self._moving_settings = moving_spots.Settings()
+
         self._analysis_detection_mode = "Time variation"
         self._capture_role_var = tk.StringVar(value="Sample")
         self._interference_state_var = tk.StringVar(value="Unknown")
@@ -1486,7 +1485,7 @@ class BasicVideoPlayer:
         self._intensity_origin_source = "assumed_full_frame"
         self._intensity_distribution_window = None
         self._intensity_average_var = tk.StringVar(value="3D Cartesian")
-        self._intensity_window_var = tk.StringVar(value="All")
+        self._intensity_window_var = tk.StringVar(value="1")
         self._intensity_medium_var = tk.StringVar(value="water")
         self._dir_filter_enabled_var = tk.BooleanVar(value=False)
         self._dir_filter_enabled = False
@@ -1513,10 +1512,8 @@ class BasicVideoPlayer:
         self._background_profile_path = None
         self._background_profile_info_var = tk.StringVar(value="Background profile: stored average")
         self._fetch_save_dir_override: Optional[Path] = None
-        self._stationary_save_dir_override: Optional[Path] = None
         self._spotrec_save_dir_override: Optional[Path] = None
         self._fetch_save_dir_var = tk.StringVar(value="")
-        self._stationary_save_dir_var = tk.StringVar(value="")
         self._spotrec_save_dir_var = tk.StringVar(value="")
         self._spotrec_requested_meta: dict = {}
         self._spotrec_sound_meta: dict = self._sound_metadata()
@@ -1540,6 +1537,7 @@ class BasicVideoPlayer:
         # Live view state
         self._live_running = False
         self._live_controller = None
+        self._live_connections = []
         self._live_app = None
         self._live_queue = queue.Queue(maxsize=2)
         self._live_after_id = None
@@ -1549,6 +1547,8 @@ class BasicVideoPlayer:
         self._live_zoom_blank_ref = None
         self._live_hist_label = None
         self._live_hist_blank_ref = None
+        self._live_hist_pixels = None
+        self._live_hist_scope_var = tk.StringVar(value="Magnified image")
         self._live_hist_mean_var = tk.StringVar(value="Image-wide mean: -")
         self._live_hist_mean_label = None
         self._live_mag_max_var = tk.StringVar(value="Magnifier max pixel: -")
@@ -1564,12 +1564,15 @@ class BasicVideoPlayer:
         self._live_intensity_plot_ref = None
         self._live_intensity_start_btn = None
         self._live_intensity_stop_btn = None
-        self._live_intensity_status_var = tk.StringVar(value="Intensity analyser stopped.")
+        self._live_analyser_apply_btn = None
+        self._live_intensity_status_var = tk.StringVar(value="Analyser stopped.")
+        self._live_analyser_timing_var = tk.StringVar(value="Actual FPS: —")
+        self._live_analyser_source_var = tk.StringVar(value="Select a region in the full view, then start.")
         self._live_intensity_buffer = deque()
         self._live_intensity_preview_queue = queue.Queue(maxsize=1)
         self._live_intensity_lock = threading.Lock()
         self._live_intensity_frame_i = 0
-        self._live_intensity_fps = float(self.LIVE_STATIONARY_CAPTURE_FPS_REQUEST)
+        self._live_intensity_fps = float(self.ROI_FPS_REQUEST_DEFAULT)
         self._live_intensity_roi_meta = None
         self._live_intensity_timing_cb = None
         self._live_intensity_roi_cb = None
@@ -1623,8 +1626,17 @@ class BasicVideoPlayer:
         self._spotrec_after_id = None
         self._spotrec_xy_series = []
         self._spotrec_phi_series = []
+        self._spotrec_intensity_series = []
+        self._spotrec_plot_labels = {}
+        self._spotrec_plot_refs = {}
+        self._spotrec_spectrum_source_var = tk.StringVar(value="φ")
+        self._spotrec_plot_info_var = tk.StringVar(value="Plots appear after Stop recording; no averaging of frames.")
+        self._spotrec_background_applied = False
         self._spotrec_frames = []
         self._spotrec_actual_fps = None
+        self._spotrec_timing_var = tk.StringVar(value="Actual FPS (camera): —")
+        self._spotrec_roi_info_var = tk.StringVar(value="")
+        self._spotrec_preview_caption_var = tk.StringVar(value="Click preview to move the ROI centre\n(shared with Live view)")
         self._spotrec_tmp_path = None
         self._spotrec_proc = None
         self._spotrec_stop_flag = None
@@ -1640,7 +1652,6 @@ class BasicVideoPlayer:
         self._spotrec_progress_var = tk.StringVar(value="")
         self._spotrec_start_btn = None
         self._spotrec_stop_btn = None
-        self._spotrec_save_btn = None
         self._spotrec_discard_btn = None
         self._spotrec_tmp_path = None
         self._spotrec_preview_label = None
@@ -1686,7 +1697,7 @@ class BasicVideoPlayer:
         self._live_display_stretch_hi_var = tk.IntVar(value=255)
         self._live_display_stretch_lo_scale = None
         self._live_display_stretch_hi_scale = None
-        self._live_xy_mode_var = tk.StringVar(value="Live XY (magnifier center)")
+        self._live_xy_mode_var = tk.StringVar(value="Live XY · selected ROI · preview frames")
         self._live_trace_mode_var = tk.StringVar(value="Mean intensity")
         self._live_zoom_var = tk.StringVar(value="8.0")
         self._live_zoom_center = None  # (x,y) in source frame pixels
@@ -1694,7 +1705,7 @@ class BasicVideoPlayer:
         self._live_last_frame = None
         self._live_xy_series: list[tuple[float, float]] = []
         self._live_xy_series_maxlen = 180
-        self._live_xy_update_every = 3
+        self._live_xy_update_every = 1
         self._live_xy_update_counter = 0
         self._live_xy_center_last: Optional[tuple[float, float]] = None
         self._live_xy_frozen_active = False
@@ -1703,23 +1714,21 @@ class BasicVideoPlayer:
         self._live_xy_ref = None
         self._live_hist_ref = None
         self._live_capture_btn = None
-        self._live_capture_status_var = tk.StringVar(value="Live stationary capture idle.")
+        self._live_capture_status_var = tk.StringVar(value="Background capture: idle · 6 s, full field")
         self._live_capture_lock = threading.Lock()
         self._live_capture_running = False
         self._live_capture_exp_ms_var = self._camera_exp_ms_var
         self._live_capture_gain_analog_var = self._camera_gain_var
         self._live_capture_gain_digital_var = tk.StringVar(
-            value=f"{self.LIVE_STATIONARY_CAPTURE_GAIN_DIGITAL:.2f}"
+            value=f"{self.ROI_DIGITAL_GAIN_DEFAULT:.2f}"
         )
         self._live_capture_fps_var = tk.StringVar(
-            value=f"{self.LIVE_STATIONARY_CAPTURE_FPS_REQUEST:.1f}"
+            value=f"{self.ROI_FPS_REQUEST_DEFAULT:.1f}"
         )
         self._live_capture_frames_var = tk.StringVar(
-            value=f"{int(self.LIVE_STATIONARY_CAPTURE_FRAMES)}"
+            value=f"{int(self.ROI_CAPTURE_FRAMES_DEFAULT)}"
         )
-        self._live_capture_roi_var = tk.StringVar(
-            value=f"{int(self.LIVE_STATIONARY_CAPTURE_ROI_RAW)}"
-        )
+        self._live_capture_roi_var = self._spotrec_size_var
         self._theta_recon_lut_cache: dict[str, dict] = {}
         self._live_disp_scale = 1.0
         self._live_disp_offset = (0, 0)
@@ -1794,39 +1803,6 @@ class BasicVideoPlayer:
         self._smap_spot_text_ids = []
         self._smap_overlay_after_id = None
         self._smap_overlay_pending = []
-        self._stationary_candidates = []
-        self._stationary_idx = 0
-        self._stationary_status_var = tk.StringVar(value="Stationary 0 / 0")
-        self._stationary_metrics_var = tk.StringVar(value="")
-        self._stationary_brightness_min_var = tk.StringVar(
-            value=f"{self.STATIONARY_BRIGHT_MIN_DEFAULT:.1f}"
-        )
-        self._stationary_r_min_var = tk.StringVar(value=f"{self.STATIONARY_R_MIN_DEFAULT:.2f}")
-        self._stationary_motion_max_var = tk.StringVar(
-            value=f"{self.STATIONARY_MOTION_MAX_DEFAULT:.2f}"
-        )
-        self._stationary_prev_btn = None
-        self._stationary_next_btn = None
-        self._stationary_capture_max_exp_ms_var = self._camera_exp_ms_var
-        self._stationary_capture_max_duration_s_var = tk.StringVar(
-            value=f"{self.STATIONARY_REC_MAX_DURATION_S_DEFAULT:.2f}"
-        )
-        self._stationary_capture_max_fps_est_var = tk.StringVar(
-            value=f"{self.STATIONARY_REC_MAX_FPS_EST_DEFAULT:.1f}"
-        )
-        self._stationary_capture_gain_analog_var = self._camera_gain_var
-        self._stationary_capture_background_subtract_var = self._save_background_subtract_var
-        self._stationary_capture_status_var = tk.StringVar(value="Stationary capture idle.")
-        self._stationary_capture_running = False
-        self._stationary_capture_lock = threading.Lock()
-        self._stationary_capture_selected_btn = None
-        self._stationary_capture_all_btn = None
-        self._stationary_spot_img_label = None
-        self._stationary_xy_label = None
-        self._stationary_phi_label = None
-        self._stationary_spot_ref = None
-        self._stationary_xy_ref = None
-        self._stationary_phi_ref = None
         self._play_popup = None
         self._play_running = False
         self._play_after_id = None
@@ -1876,7 +1852,7 @@ class BasicVideoPlayer:
         self._refresh_save_dir_labels()
         self._update_spotrec_label()
         self._start_ui_pump()
-        self._spotrec_size_var.trace_add("write", lambda *_: self._spotrec_update_preview(gray_frame=self._live_last_frame))
+        self._spotrec_size_var.trace_add("write", self._on_shared_roi_changed)
 
     def _build_ui(self) -> None:
         global_bar = ttk.Frame(self.root, padding=(8, 6, 8, 2))
@@ -1913,17 +1889,14 @@ class BasicVideoPlayer:
 
         self._live_tab = ttk.Frame(notebook)
         self._analysis_tab = ttk.Frame(notebook)
-        self._stationary_tab = ttk.Frame(notebook)
         self._spotrec_tab = ttk.Frame(notebook)
-        notebook.add(self._live_tab, text="Live video")
-        notebook.add(self._analysis_tab, text="Spot analysis")
-        notebook.add(self._stationary_tab, text="Stationary rods")
-        notebook.add(self._spotrec_tab, text="Spot examine")
+        notebook.add(self._live_tab, text="Live view")
+        notebook.add(self._analysis_tab, text="Spot detection")
+        notebook.add(self._spotrec_tab, text="Spot recording")
         notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         self._build_live_ui(self._live_tab)
         self._build_analysis_ui(self._analysis_tab)
-        self._build_stationary_ui(self._stationary_tab)
         self._build_spotrec_ui(self._spotrec_tab)
 
     def _build_live_ui(self, parent: tk.Widget) -> None:
@@ -1959,15 +1932,35 @@ class BasicVideoPlayer:
         self._live_background_select_btn.pack(side=tk.LEFT, padx=(6, 0))
         self._live_background_capture_btn = ttk.Button(
             bg_row,
-            text="Capture background",
+            text="Capture background (6 s)",
             command=self._capture_background_profile_from_live_settings,
         )
         self._live_background_capture_btn.pack(side=tk.LEFT, padx=(6, 0))
         ttk.Label(bg_row, textvariable=self._background_profile_info_var).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(parent, textvariable=self._live_capture_status_var,
+                  padding=(16, 0, 8, 4), wraplength=1100).pack(fill=tk.X)
         ttk.Label(top, text="Zoom x").pack(side=tk.LEFT, padx=(6, 0))
         ttk.Entry(top, textvariable=self._live_zoom_var, width=5).pack(side=tk.LEFT)
 
         ttk.Label(top, textvariable=self._live_status_var).pack(side=tk.RIGHT)
+
+        stretch_box = ttk.LabelFrame(parent, text="Display stretch · full view and magnifier", padding=(8, 0, 8, 2))
+        stretch_box.pack(fill=tk.X, padx=8, pady=(0, 4))
+        ttk.Checkbutton(stretch_box, text="Enable", variable=self._live_display_stretch_var,
+                        command=self._on_live_display_stretch_toggle).pack(side=tk.LEFT)
+        ttk.Label(stretch_box, text="Low").pack(side=tk.LEFT, padx=(10, 2))
+        self._live_display_stretch_lo_scale = tk.Scale(
+            stretch_box, from_=0, to=255, orient=tk.HORIZONTAL, resolution=1,
+            variable=self._live_display_stretch_lo_var, command=self._on_live_display_stretch_change,
+            length=180, width=10)
+        self._live_display_stretch_lo_scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Label(stretch_box, text="High").pack(side=tk.LEFT, padx=(10, 2))
+        self._live_display_stretch_hi_scale = tk.Scale(
+            stretch_box, from_=0, to=255, orient=tk.HORIZONTAL, resolution=1,
+            variable=self._live_display_stretch_hi_var, command=self._on_live_display_stretch_change,
+            length=180, width=10)
+        self._live_display_stretch_hi_scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Label(stretch_box, text="Display only; saved pixels unchanged").pack(side=tk.LEFT, padx=10)
 
         view = ttk.Frame(parent, padding=8)
         view.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -1985,7 +1978,7 @@ class BasicVideoPlayer:
 
         right_outer = ttk.Frame(view)
         right_outer.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        right_canvas = tk.Canvas(right_outer, width=340, highlightthickness=0)
+        right_canvas = tk.Canvas(right_outer, width=340, highlightthickness=0, yscrollincrement=24)
         right_scroll = ttk.Scrollbar(right_outer, orient=tk.VERTICAL, command=right_canvas.yview)
         right_canvas.configure(yscrollcommand=right_scroll.set)
         right_scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -1995,130 +1988,74 @@ class BasicVideoPlayer:
         right.bind("<Configure>", lambda _event: right_canvas.configure(scrollregion=right_canvas.bbox("all")))
         right_canvas.bind("<Configure>", lambda event: right_canvas.itemconfigure(right_window, width=event.width))
         self._live_controls_canvas = right_canvas
+        self.root.bind("<MouseWheel>", self._on_live_sidebar_wheel, add="+")
         ttk.Label(parent, textvariable=self._session_dir_var, padding=(8, 0, 8, 4), justify=tk.LEFT, wraplength=1100).pack(
             side=tk.TOP, anchor="w", fill=tk.X
         )
-        self._live_zoom_label = tk.Label(right, bg="black")
-        self._live_zoom_label.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-        trace_controls = ttk.Frame(right)
-        trace_controls.pack(fill=tk.X)
-        ttk.Label(trace_controls, text="Time trace").pack(side=tk.LEFT)
-        trace_selector = ttk.Combobox(trace_controls, textvariable=self._live_trace_mode_var,
-                     values=("Mean intensity", "X anisotropy", "Y anisotropy", "X + Y anisotropy"),
-                     state="readonly", width=18)
-        trace_selector.pack(side=tk.LEFT)
-        trace_selector.bind('<<ComboboxSelected>>', lambda event: self._live_render_intensity_plot(force=True))
-        roi_controls = ttk.Frame(right)
-        roi_controls.pack(fill=tk.X)
-        ttk.Label(roi_controls, text="ROI sensor px (even)").pack(side=tk.LEFT)
-        ttk.Entry(roi_controls, textvariable=self._live_capture_roi_var, width=5).pack(side=tk.LEFT)
-        ttk.Button(roi_controls, text="Apply ROI/settings", command=self._apply_magnifier_roi).pack(side=tk.LEFT)
-        ttk.Button(right, text="Use magnifier centre for Spot examine", command=self._use_live_spot).pack(anchor="w")
-        ttk.Label(right, textvariable=self._live_zoom_center_var, justify=tk.LEFT).pack(
-            side=tk.TOP, anchor="w", pady=(4, 0)
-        )
-        self._live_mag_max_label = ttk.Label(right, textvariable=self._live_mag_max_var, justify=tk.LEFT)
-        self._live_mag_max_label.pack(side=tk.TOP, anchor="w", pady=(4, 0))
-        ttk.Label(right, text="Magnifier histogram").pack(side=tk.TOP, anchor="w", pady=(6, 0))
-        self._live_hist_label = tk.Label(right, bg="white")
-        self._live_hist_label.pack(side=tk.TOP, fill=tk.X)
-        self._live_hist_mean_label = ttk.Label(right, textvariable=self._live_hist_mean_var, justify=tk.LEFT)
-        self._live_hist_mean_label.pack(side=tk.TOP, anchor="w", pady=(4, 0))
-        stretch_box = ttk.LabelFrame(right, text="Display grayscale stretch")
-        stretch_box.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
-        ttk.Checkbutton(
-            stretch_box,
-            text="Enable stretch",
-            variable=self._live_display_stretch_var,
-            command=self._on_live_display_stretch_toggle,
-        ).pack(side=tk.TOP, anchor="w")
-        ttk.Label(stretch_box, text="Low").pack(side=tk.TOP, anchor="w", pady=(4, 0))
-        self._live_display_stretch_lo_scale = tk.Scale(
-            stretch_box,
-            from_=0,
-            to=255,
-            orient=tk.HORIZONTAL,
-            resolution=1,
-            variable=self._live_display_stretch_lo_var,
-            command=self._on_live_display_stretch_change,
-        )
-        self._live_display_stretch_lo_scale.pack(side=tk.TOP, fill=tk.X)
-        ttk.Label(stretch_box, text="High").pack(side=tk.TOP, anchor="w")
-        self._live_display_stretch_hi_scale = tk.Scale(
-            stretch_box,
-            from_=0,
-            to=255,
-            orient=tk.HORIZONTAL,
-            resolution=1,
-            variable=self._live_display_stretch_hi_var,
-            command=self._on_live_display_stretch_change,
-        )
-        self._live_display_stretch_hi_scale.pack(side=tk.TOP, fill=tk.X)
-        ttk.Label(right, textvariable=self._live_xy_mode_var).pack(side=tk.TOP, anchor="w", pady=(8, 0))
-        self._live_xy_label = ttk.Label(right)
-        self._live_xy_label.pack(side=tk.TOP, anchor="w", pady=(2, 0))
-        cap_row = ttk.Frame(right)
-        cap_row.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
-        settings = ttk.LabelFrame(cap_row, text="Magnifier capture settings")
-        settings.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
-        ttk.Label(settings, text="Exp (ms)").grid(row=0, column=0, sticky="w")
-        ttk.Entry(settings, textvariable=self._live_capture_exp_ms_var, width=7).grid(
-            row=0, column=1, sticky="w", padx=(6, 10)
-        )
-        ttk.Label(settings, text="FPS req").grid(row=0, column=2, sticky="w")
-        ttk.Entry(settings, textvariable=self._live_capture_fps_var, width=7).grid(
-            row=0, column=3, sticky="w", padx=(6, 0)
-        )
-        ttk.Label(settings, text="Gain A").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        ttk.Entry(settings, textvariable=self._live_capture_gain_analog_var, width=7).grid(
-            row=1, column=1, sticky="w", padx=(6, 10), pady=(4, 0)
-        )
-        ttk.Label(settings, text="Gain D").grid(row=1, column=2, sticky="w", pady=(4, 0))
-        ttk.Entry(settings, textvariable=self._live_capture_gain_digital_var, width=7).grid(
-            row=1, column=3, sticky="w", padx=(6, 0), pady=(4, 0)
-        )
-        ttk.Label(settings, text="Frames").grid(row=2, column=0, sticky="w", pady=(4, 0))
-        ttk.Entry(settings, textvariable=self._live_capture_frames_var, width=7).grid(
-            row=2, column=1, sticky="w", padx=(6, 10), pady=(4, 0)
-        )
-        ttk.Label(settings, text="ROI raw").grid(row=2, column=2, sticky="w", pady=(4, 0))
-        ttk.Entry(settings, textvariable=self._live_capture_roi_var, width=7).grid(
-            row=2, column=3, sticky="w", padx=(6, 0), pady=(4, 0)
-        )
-        ttk.Checkbutton(
-            settings,
-            text="Save with background subtraction",
-            variable=self._live_capture_background_subtract_var,
-        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        self._live_capture_btn = ttk.Button(
-            cap_row,
-            text="Capture stationary from magnifier",
-            command=self._live_capture_stationary_from_magnifier,
-        )
-        self._live_capture_btn.pack(side=tk.TOP, anchor="w")
-        ttk.Label(cap_row, textvariable=self._live_capture_status_var, justify=tk.LEFT).pack(
-            side=tk.TOP, anchor="w", pady=(4, 0)
-        )
-        analyser = ttk.LabelFrame(right, text="Live intensity analyser")
-        analyser.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
-        self._live_intensity_start_btn = ttk.Button(
-            analyser,
-            text="Start analysing magnified region",
-            command=self._start_live_intensity_analysis,
-        )
-        self._live_intensity_start_btn.pack(side=tk.TOP, anchor="w")
-        self._live_intensity_stop_btn = ttk.Button(
-            analyser,
-            text="Stop analysing",
-            command=self._on_stop_live_intensity_analysis,
-        )
+        selected = ttk.LabelFrame(right, text="Selected region", padding=5)
+        selected.pack(fill=tk.X)
+        self._live_zoom_label = tk.Label(selected, bg="black")
+        self._live_zoom_label.pack(fill=tk.X)
+        ttk.Label(selected, textvariable=self._live_zoom_center_var).pack(anchor="w", pady=(4, 0))
+        self._live_mag_max_label = ttk.Label(selected, textvariable=self._live_mag_max_var)
+        self._live_mag_max_label.pack(anchor="w")
+        roi_controls = ttk.Frame(selected)
+        roi_controls.pack(fill=tk.X, pady=4)
+        ttk.Label(roi_controls, text="ROI width (sensor px)").pack(side=tk.LEFT)
+        ttk.Entry(roi_controls, textvariable=self._live_capture_roi_var, width=5).pack(side=tk.LEFT, padx=4)
+        ttk.Button(roi_controls, text="Apply", command=self._apply_magnifier_roi).pack(side=tk.LEFT)
+        self._live_capture_btn = ttk.Button(selected, text="Record this spot…", command=self._use_live_spot)
+        self._live_capture_btn.pack(anchor="w")
+        ttk.Label(selected, text="Opens Spot recording. Cyan box = shared ROI.").pack(anchor="w")
+        ttk.Label(selected, textvariable=self._live_xy_mode_var, wraplength=310).pack(anchor="w", pady=(6, 0))
+        self._live_xy_label = ttk.Label(selected)
+        self._live_xy_label.pack(anchor="w")
+        histogram, self._live_hist_visible_var = self._live_details(
+            selected, "Pixel intensity histogram", self._refresh_live_histogram)
+        ttk.Label(histogram, textvariable=self._live_hist_scope_var).pack(anchor="w")
+        ttk.Label(histogram, text="Pixel count vs intensity (0–255). Before stretch;\nfollows the live background-subtraction setting.",
+                  justify=tk.LEFT).pack(anchor="w")
+        self._live_hist_label = tk.Label(histogram, bg="white")
+        self._live_hist_label.pack(fill=tk.X)
+        self._live_hist_mean_label = ttk.Label(stretch_box, textvariable=self._live_hist_mean_var)
+        # The full-image mean belongs with the full view, not the magnifier histogram.
+        self._live_hist_mean_label.pack(side=tk.RIGHT)
+
+        analyser = ttk.LabelFrame(right, text="High-speed ROI analyser", padding=5)
+        analyser.pack(fill=tk.X, pady=(8, 0))
+        buttons = ttk.Frame(analyser)
+        buttons.pack(fill=tk.X, pady=4)
+        self._live_intensity_start_btn = ttk.Button(buttons, text="Start analyser", command=self._start_live_intensity_analysis)
+        self._live_intensity_start_btn.pack(side=tk.LEFT)
+        self._live_intensity_stop_btn = ttk.Button(buttons, text="Stop analyser", command=self._on_stop_live_intensity_analysis)
         self._live_intensity_stop_btn.state(["disabled"])
-        self._live_intensity_stop_btn.pack(side=tk.TOP, anchor="w", pady=(4, 0))
-        ttk.Label(analyser, textvariable=self._live_intensity_status_var, justify=tk.LEFT).pack(
-            side=tk.TOP, anchor="w", pady=(4, 0)
-        )
-        self._live_intensity_plot_label = ttk.Label(analyser)
-        self._live_intensity_plot_label.pack(side=tk.TOP, anchor="w", pady=(4, 0))
+        self._live_intensity_stop_btn.pack(side=tk.LEFT, padx=4)
+        timing = ttk.Frame(analyser)
+        timing.pack(fill=tk.X)
+        ttk.Label(timing, text="FPS request").pack(side=tk.LEFT)
+        ttk.Entry(timing, textvariable=self._live_capture_fps_var, width=7).pack(side=tk.LEFT, padx=4)
+        self._live_analyser_apply_btn = ttk.Button(timing, text="Apply", command=self._apply_analyser_settings)
+        self._live_analyser_apply_btn.state(["disabled"])
+        self._live_analyser_apply_btn.pack(side=tk.LEFT)
+        ttk.Label(analyser, text="Used on Start; Apply updates a running analyser.", wraplength=310).pack(anchor="w")
+        ttk.Label(analyser, textvariable=self._live_analyser_timing_var).pack(anchor="w")
+        digital_gain = ttk.Frame(analyser)
+        digital_gain.pack(fill=tk.X)
+        ttk.Label(digital_gain, text="Digital gain").pack(side=tk.LEFT)
+        ttk.Entry(digital_gain, textvariable=self._live_capture_gain_digital_var, width=7).pack(side=tk.LEFT, padx=4)
+        ttk.Label(analyser, textvariable=self._live_analyser_source_var, wraplength=310, justify=tk.LEFT).pack(fill=tk.X)
+        trace_controls = ttk.Frame(analyser)
+        trace_controls.pack(fill=tk.X, pady=4)
+        ttk.Label(trace_controls, text="Plot").pack(side=tk.LEFT)
+        trace_selector = ttk.Combobox(trace_controls, textvariable=self._live_trace_mode_var,
+                     values=("Mean intensity", "X anisotropy", "Y anisotropy", "X + Y anisotropy", "XY scatter"),
+                     state="readonly", width=21)
+        trace_selector.pack(side=tk.LEFT, padx=4)
+        trace_selector.bind('<<ComboboxSelected>>', lambda event: self._live_render_intensity_plot(force=True))
+        ttk.Label(analyser, textvariable=self._live_intensity_status_var, wraplength=310, justify=tk.LEFT).pack(fill=tk.X)
+        self._live_intensity_plot_label = ttk.Label(analyser, wraplength=300)
+        self._live_intensity_plot_label.pack(anchor="w", pady=(4, 0))
+
         blank = Image.new("L", (self._live_zoom_output_px, self._live_zoom_output_px), 0)
         self._live_zoom_blank_ref = ImageTk.PhotoImage(blank)
         self._live_zoom_label.configure(image=self._live_zoom_blank_ref)
@@ -2133,11 +2070,42 @@ class BasicVideoPlayer:
         self._live_xy_label.configure(image=self._live_xy_ref)
         self._live_render_intensity_plot(force=True)
 
+    def _on_live_sidebar_wheel(self, event):
+        widget = event.widget
+        # Keep the normal wheel behaviour of controls that edit a value.
+        if widget.winfo_class() in ("TCombobox", "Spinbox", "TSpinbox", "Scale", "TScale"):
+            return
+        while widget is not None:
+            if widget is self._live_controls_canvas:
+                if event.delta and self._live_controls_canvas.yview() != (0.0, 1.0):
+                    steps = max(1, int(abs(event.delta) / 120))
+                    self._live_controls_canvas.yview_scroll(-3 * steps if event.delta > 0 else 3 * steps, "units")
+                    return "break"
+                return
+            widget = widget.master
+
+    def _live_details(self, parent: tk.Widget, title: str, on_open=None):
+        section = ttk.Frame(parent)
+        section.pack(fill=tk.X, pady=(6, 0))
+        visible = tk.BooleanVar(value=False)
+        content = ttk.Frame(section, padding=(4, 4, 0, 4))
+
+        def toggle():
+            if visible.get():
+                content.pack(fill=tk.X)
+                if on_open is not None:
+                    on_open()
+            else:
+                content.pack_forget()
+
+        ttk.Checkbutton(section, text=title, variable=visible, command=toggle).pack(anchor="w")
+        return content, visible
+
     def _build_analysis_ui(self, parent: tk.Widget) -> None:
         top = ttk.Frame(parent, padding=8)
         top.pack(side=tk.TOP, fill=tk.X)
 
-        ttk.Button(top, text="Select AVI/NPY", command=self.open_video).pack(side=tk.LEFT)
+        ttk.Button(top, text="Open AVI/NPY…", command=self.open_video).pack(side=tk.LEFT)
         self._fetch_btn = ttk.Button(top, text="Capture frame stack", command=self._on_fetch_frames)
         self._fetch_btn.pack(side=tk.LEFT, padx=(8, 0))
         self._fetch_close_btn = ttk.Button(top, text="Close loaded file", command=self._close_loaded_source)
@@ -2160,13 +2128,13 @@ class BasicVideoPlayer:
             variable=self._fetch_background_subtract_var,
         ).pack(side=tk.LEFT, padx=(10, 0))
         ttk.Label(save_row, textvariable=self._background_profile_info_var).pack(side=tk.LEFT, padx=(6, 0))
-        self.status_var = tk.StringVar(value="No video loaded")
+        self.status_var = tk.StringVar(value="No frame stack or video loaded")
         ttk.Label(save_row, textvariable=self.status_var).pack(side=tk.LEFT, padx=(12, 0))
         conditions = ttk.Frame(parent, padding=(8, 0, 8, 4))
         conditions.pack(side=tk.TOP, fill=tk.X)
         ttk.Label(conditions, text="Detection").pack(side=tk.LEFT)
-        ttk.Combobox(conditions, textvariable=self._detection_mode_var, values=("Time variation", "Intensity"),
-                 state="readonly", width=15).pack(side=tk.LEFT, padx=(6, 12))
+        ttk.Combobox(conditions, textvariable=self._detection_mode_var, values=("Time variation", "Intensity", moving_spots.MODE_NAME),
+                 state="readonly", width=27).pack(side=tk.LEFT, padx=(6, 12))
         ttk.Label(conditions, text="Exposure/gain and recording conditions are shared across tabs.").pack(side=tk.LEFT, padx=12)
         ttk.Label(parent, textvariable=self._fetch_save_dir_var, padding=(8, 0, 8, 4), justify=tk.LEFT, wraplength=1100).pack(
             side=tk.TOP, anchor="w", fill=tk.X
@@ -2227,12 +2195,14 @@ class BasicVideoPlayer:
         self.spot_next_btn.pack(side=tk.LEFT, padx=(4, 0))
         self._spot_status_var = tk.StringVar(value="Spot 0 / 0")
         ttk.Label(nav, textvariable=self._spot_status_var).pack(side=tk.LEFT, padx=(8, 0))
-        self._spot_play_btn = ttk.Button(nav, text="Play spot", command=self._open_spot_playback)
+        self._spot_play_btn = ttk.Button(nav, text="Replay spot crop", command=self._open_spot_playback)
         self._spot_play_btn.pack(side=tk.RIGHT)
         edits = ttk.Frame(controls)
         edits.pack(fill=tk.X, pady=4)
-        ttk.Button(edits, text="Add spot: click map", command=self._arm_add_spot).pack(side=tk.LEFT)
-        ttk.Button(edits, text="Remove selected", command=self._remove_manual_spot).pack(side=tk.LEFT, padx=4)
+        self._add_spot_btn = ttk.Button(edits, text="Add spot: click map", command=self._arm_add_spot)
+        self._add_spot_btn.pack(side=tk.LEFT)
+        self._remove_spot_btn = ttk.Button(edits, text="Remove selected", command=self._remove_manual_spot)
+        self._remove_spot_btn.pack(side=tk.LEFT, padx=4)
 
         brightness = ttk.LabelFrame(controls, text="Spot brightness — no display gain")
         brightness.pack(fill=tk.X, pady=(8, 0))
@@ -2245,15 +2215,16 @@ class BasicVideoPlayer:
         self._brightness_table.pack(fill=tk.X)
         params = ttk.Frame(controls)
         params.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
-        ttk.Label(params, text="DoG k").grid(row=0, column=0, sticky="w")
+        ttk.Label(params, text="DoG threshold (k × SD)").grid(row=0, column=0, sticky="w")
         self._dog_k_var = tk.StringVar(value=f"{self._dog_k_std:.2f}")
-        ttk.Entry(params, textvariable=self._dog_k_var, width=10).grid(row=0, column=1, sticky="w", padx=(6, 0))
+        self._dog_k_entry = ttk.Entry(params, textvariable=self._dog_k_var, width=10)
+        self._dog_k_entry.grid(row=0, column=1, sticky="w", padx=(6, 0))
 
-        ttk.Label(params, text="Spot window").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(params, text="Spot window (sensor px)").grid(row=1, column=0, sticky="w", pady=(6, 0))
         self._spot_win_var = tk.StringVar(value=str(self._spot_window_size))
         ttk.Entry(params, textvariable=self._spot_win_var, width=10).grid(row=1, column=1, sticky="w", padx=(6, 0), pady=(6, 0))
 
-        ttk.Label(params, text="Min Hollowness Score").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(params, text="Min XY ring score (0 = off)").grid(row=2, column=0, sticky="w", pady=(6, 0))
         self._ring_score_min_var = tk.StringVar(value=f"{self._ring_score_min:.2f}")
         self._ring_score_entry = ttk.Entry(params, textvariable=self._ring_score_min_var, width=10)
         self._ring_score_entry.grid(row=2, column=1, sticky="w", padx=(6, 0), pady=(6, 0))
@@ -2272,26 +2243,62 @@ class BasicVideoPlayer:
         )
         self._auto_inspect_chk.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self._auto_inspect_chk.state(["disabled"])
+        ttk.Label(params, text="Ring / range filters: Time variation only.\n"
+                  "Odd window 19 uses 18 × 18 sensor pixels for X/Y.",
+                  justify=tk.LEFT).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         self._spot_update_btn = ttk.Button(controls, text="Update analysis", command=self._apply_spot_params)
         self._spot_update_btn.pack(side=tk.TOP, anchor="w", pady=(8, 0))
 
-        orientation = ttk.LabelFrame(controls, text="Intensity orientation")
+        moving = ttk.LabelFrame(controls, text="Moving sample — experimental")
+        self._moving_controls = moving
+        moving.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(moving, text="Per-frame DoG k × SD").grid(row=0, column=0, sticky="w")
+        ttk.Entry(moving, textvariable=self._moving_k_var, width=7).grid(row=0, column=1, padx=6, pady=4)
+        ttk.Label(moving, text="Minimum detected frames").grid(row=1, column=0, sticky="w")
+        self._moving_min_entry = ttk.Entry(moving, textvariable=self._moving_min_frames_var, width=7)
+        self._moving_min_entry.grid(row=1, column=1, padx=6)
+        ttk.Label(moving, text="Match tolerance (sensor px)").grid(row=2, column=0, sticky="w")
+        self._moving_tolerance_entry = ttk.Entry(moving, textvariable=self._moving_tolerance_var, width=7)
+        self._moving_tolerance_entry.grid(row=2, column=1, padx=6)
+        self._moving_positive_check = ttk.Checkbutton(moving,
+            text="Require positive contrast in every missed frame", variable=self._moving_positive_var)
+        self._moving_positive_check.grid(row=3, column=0, columnspan=2, sticky="w")
+        ttk.Label(moving, textvariable=self._moving_status_var, wraplength=330, justify=tk.LEFT).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Button(moving, text="Inspect stage / accepted and rejected tracks…",
+                   command=self._open_moving_inspector).grid(row=5, column=0, columnspan=2, sticky="w", pady=4)
+        self._detection_mode_var.trace_add("write", self._sync_moving_controls)
+        self._sync_moving_controls()
+
+        orientation = ttk.LabelFrame(controls, text="Orientation (Intensity / Moving sample)")
         orientation.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
-        ttk.Label(orientation, text="Average in").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(orientation, textvariable=self._intensity_average_var, values=intensity_spots.AVERAGING_METHODS,
-                     state="readonly", width=18).grid(row=0, column=1, sticky="w", padx=6)
-        ttk.Label(orientation, text="Frames / average").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(orientation, textvariable=self._intensity_window_var, width=12).grid(row=1, column=1, sticky="w", padx=6)
-        ttk.Label(orientation, text="Medium (Fresnel + hole)").grid(row=2, column=0, sticky="w")
+        frame_mode = ttk.Frame(orientation)
+        frame_mode.grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Radiobutton(frame_mode, text="Each frame (1)", variable=self._intensity_window_var,
+                        value="1").pack(side=tk.LEFT)
+        ttk.Radiobutton(frame_mode, text="All frames", variable=self._intensity_window_var,
+                        value="All").pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Label(orientation, text="Averaging step").grid(row=1, column=0, sticky="w")
+        self._intensity_average_combo = ttk.Combobox(
+            orientation, textvariable=self._intensity_average_var, values=intensity_spots.AVERAGING_METHODS,
+            state="readonly", width=18)
+        self._intensity_average_combo.grid(row=1, column=1, sticky="w", padx=6)
+        self._intensity_window_var.trace_add("write", self._sync_intensity_average_control)
+        self._sync_intensity_average_control()
+        ttk.Label(orientation, text="Sample medium").grid(row=2, column=0, sticky="w")
         self._theta_model_combo = ttk.Combobox(
             orientation, textvariable=self._intensity_medium_var,
             values=tuple(self.THETA_RECON_MODELS), state="readonly", width=18,
         )
         self._theta_model_combo.grid(row=2, column=1, sticky="w", padx=6)
         self._theta_model_combo.bind("<<ComboboxSelected>>", lambda _event: self._update_spot_view())
-        ttk.Button(orientation, text="Theta / projection", command=self._open_intensity_distribution).grid(
+        ttk.Button(orientation, text="Show orientation distributions…", command=self._open_intensity_distribution).grid(
             row=3, column=0, columnspan=2, sticky="w", pady=6)
+        ttk.Label(orientation, text="Opens population plots for all detected spots.\n"
+                  "Side plots stay frame by frame.\n"
+                  "Uses saved pixels; no extra BG subtraction.", justify=tk.LEFT).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
         ttk.Separator(right, orient=tk.HORIZONTAL).pack(side=tk.TOP, fill=tk.X, pady=(0, 10))
 
@@ -2300,6 +2307,9 @@ class BasicVideoPlayer:
         self._spot_img_label.pack(side=tk.TOP, anchor="w", pady=(2, 10))
 
         ttk.Label(right, text="X/Y scatter").pack(side=tk.TOP, anchor="w")
+        self._spot_variation_var = tk.StringVar(value="No spot selected.")
+        ttk.Label(right, textvariable=self._spot_variation_var, justify=tk.LEFT,
+                  wraplength=320).pack(side=tk.TOP, anchor="w", pady=(2, 4))
         self._xy_img_label = ttk.Label(right)
         self._xy_img_label.pack(side=tk.TOP, anchor="w", pady=(2, 10))
 
@@ -2319,102 +2329,6 @@ class BasicVideoPlayer:
         self.bottom_var = tk.StringVar(value="")
         ttk.Label(main, textvariable=self.bottom_var).pack(side=tk.BOTTOM, anchor="w")
 
-    def _build_stationary_ui(self, parent: tk.Widget) -> None:
-        top = ttk.Frame(parent, padding=8)
-        top.pack(side=tk.TOP, fill=tk.X)
-
-        ttk.Label(top, text="Min brightness").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=self._stationary_brightness_min_var, width=8).pack(
-            side=tk.LEFT, padx=(6, 12)
-        )
-        ttk.Label(top, text="Min mean r").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=self._stationary_r_min_var, width=8).pack(
-            side=tk.LEFT, padx=(6, 12)
-        )
-        ttk.Label(top, text="Max XY p86-p14").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=self._stationary_motion_max_var, width=8).pack(
-            side=tk.LEFT, padx=(6, 12)
-        )
-        ttk.Button(top, text="Find stationary rods", command=self._refresh_stationary_candidates).pack(
-            side=tk.LEFT
-        )
-        ttk.Label(top, textvariable=self._stationary_status_var).pack(side=tk.RIGHT)
-
-        nav = ttk.Frame(parent, padding=(8, 0, 8, 0))
-        nav.pack(side=tk.TOP, fill=tk.X)
-        self._stationary_prev_btn = ttk.Button(
-            nav, text="<", width=3, command=self._prev_stationary_spot
-        )
-        self._stationary_prev_btn.pack(side=tk.LEFT)
-        self._stationary_next_btn = ttk.Button(
-            nav, text=">", width=3, command=self._next_stationary_spot
-        )
-        self._stationary_next_btn.pack(side=tk.LEFT, padx=(4, 0))
-        ttk.Label(nav, textvariable=self._stationary_metrics_var).pack(side=tk.LEFT, padx=(10, 0))
-
-        capture = ttk.Frame(parent, padding=(8, 6, 8, 0))
-        capture.pack(side=tk.TOP, fill=tk.X)
-        ttk.Label(capture, text="Max-FPS mode: 14x14, Exp (ms)").pack(side=tk.LEFT)
-        ttk.Entry(capture, textvariable=self._stationary_capture_max_exp_ms_var, width=6).pack(
-            side=tk.LEFT, padx=(4, 8)
-        )
-        ttk.Label(capture, text="Analogue gain").pack(side=tk.LEFT)
-        ttk.Entry(capture, textvariable=self._stationary_capture_gain_analog_var, width=6).pack(
-            side=tk.LEFT, padx=(4, 8)
-        )
-        ttk.Label(capture, text="Duration (s)").pack(side=tk.LEFT)
-        ttk.Entry(capture, textvariable=self._stationary_capture_max_duration_s_var, width=6).pack(
-            side=tk.LEFT, padx=(4, 8)
-        )
-        ttk.Label(capture, text="FPS estimate").pack(side=tk.LEFT)
-        ttk.Entry(capture, textvariable=self._stationary_capture_max_fps_est_var, width=7).pack(
-            side=tk.LEFT, padx=(4, 12)
-        )
-        ttk.Checkbutton(
-            capture,
-            text="Subtract background",
-            variable=self._stationary_capture_background_subtract_var,
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        self._stationary_capture_selected_btn = ttk.Button(
-            capture, text="Record selected", command=self._stationary_capture_selected
-        )
-        self._stationary_capture_selected_btn.pack(side=tk.LEFT)
-        self._stationary_capture_all_btn = ttk.Button(
-            capture, text="Record all stationary", command=self._stationary_capture_all
-        )
-        self._stationary_capture_all_btn.pack(side=tk.LEFT, padx=(6, 0))
-
-        capture_status = ttk.Frame(parent, padding=(8, 2, 8, 2))
-        capture_status.pack(side=tk.TOP, fill=tk.X)
-        ttk.Label(capture_status, textvariable=self._stationary_capture_status_var).pack(
-            side=tk.LEFT, anchor="w"
-        )
-        ttk.Label(capture_status, textvariable=self._stationary_save_dir_var, justify=tk.LEFT, wraplength=900).pack(
-            side=tk.RIGHT, anchor="e"
-        )
-
-        plots = ttk.Frame(parent, padding=8)
-        plots.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-        plots.columnconfigure(0, weight=1)
-        plots.columnconfigure(1, weight=1)
-        plots.rowconfigure(0, weight=1)
-        plots.rowconfigure(1, weight=1)
-
-        ttk.Label(plots, text="S-map window").grid(row=0, column=0, sticky="w")
-        ttk.Label(plots, text="X/Y scatter").grid(row=0, column=1, sticky="w")
-        self._stationary_spot_img_label = ttk.Label(plots)
-        self._stationary_spot_img_label.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
-        self._stationary_xy_label = ttk.Label(plots)
-        self._stationary_xy_label.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
-
-        phi_row = ttk.Frame(parent, padding=(8, 0, 8, 8))
-        phi_row.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-        ttk.Label(phi_row, text="Phi(t)").pack(side=tk.TOP, anchor="w")
-        self._stationary_phi_label = ttk.Label(phi_row)
-        self._stationary_phi_label.pack(side=tk.TOP, anchor="w")
-
-        self._update_stationary_view()
-
 
     def _build_spotrec_ui(self, parent: tk.Widget) -> None:
         top = ttk.Frame(parent, padding=8)
@@ -2427,7 +2341,7 @@ class BasicVideoPlayer:
         self._spotrec_stop_btn.state(["disabled"])
         self._spotrec_stop_btn.pack(side=tk.LEFT, padx=(6, 0))
 
-        ttk.Label(top, text="FPS").pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Label(top, text="FPS request").pack(side=tk.LEFT, padx=(12, 0))
         ttk.Entry(top, textvariable=self._spotrec_fps_var, width=7).pack(side=tk.LEFT)
         ttk.Label(top, text="Exp (ms)").pack(side=tk.LEFT, padx=(12, 0))
         ttk.Entry(top, textvariable=self._spotrec_exp_ms_var, width=7).pack(side=tk.LEFT)
@@ -2441,28 +2355,68 @@ class BasicVideoPlayer:
         ttk.Label(top, text="ROI size (sensor px)").pack(side=tk.LEFT, padx=(12, 0))
         ttk.Entry(top, textvariable=self._spotrec_size_var, width=5).pack(side=tk.LEFT)
 
-        self._spotrec_save_btn = ttk.Button(top, text="Save copy…", command=self._spotrec_save)
-        self._spotrec_save_btn.state(["disabled"])
-        self._spotrec_save_btn.pack(side=tk.LEFT, padx=(12, 0))
-        self._spotrec_discard_btn = ttk.Button(top, text="Close recording", command=self._spotrec_discard)
+        self._spotrec_discard_btn = ttk.Button(top, text="Clear plots (keep file)", command=self._spotrec_discard)
         self._spotrec_discard_btn.state(["disabled"])
         self._spotrec_discard_btn.pack(side=tk.LEFT, padx=(6, 0))
 
         ttk.Label(top, textvariable=self._spotrec_status_var).pack(side=tk.RIGHT)
         ttk.Label(top, textvariable=self._spotrec_progress_var).pack(side=tk.RIGHT, padx=(0, 12))
+        readback = ttk.Frame(parent, padding=(8, 0, 8, 4))
+        readback.pack(fill=tk.X)
+        ttk.Label(readback, textvariable=self._spotrec_timing_var).pack(side=tk.LEFT)
+        ttk.Label(readback, textvariable=self._spotrec_roi_info_var).pack(side=tk.LEFT, padx=(16, 0))
         ttk.Label(parent, textvariable=self._background_profile_info_var, padding=(8, 0, 8, 4)).pack(fill=tk.X)
         ttk.Label(parent, textvariable=self._spotrec_save_dir_var, padding=(8, 0, 8, 4), justify=tk.LEFT, wraplength=1100).pack(
             side=tk.TOP, anchor="w", fill=tk.X
         )
 
-        preview = ttk.Frame(parent, padding=(8, 0, 8, 8))
+        # All nine plots remain reachable on smaller screens.
+        scroller = ttk.Frame(parent)
+        scroller.pack(fill=tk.BOTH, expand=True)
+        scroller.rowconfigure(0, weight=1)
+        scroller.columnconfigure(0, weight=1)
+        canvas = tk.Canvas(scroller, highlightthickness=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vertical = ttk.Scrollbar(scroller, orient=tk.VERTICAL, command=canvas.yview)
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal = ttk.Scrollbar(scroller, orient=tk.HORIZONTAL, command=canvas.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        body = ttk.Frame(canvas)
+        item = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(item, width=max(event.width, body.winfo_reqwidth())))
+        self._spotrec_plots_canvas = canvas
+        self.root.bind_all("<MouseWheel>", self._on_spotrec_plots_wheel, add="+")
+
+        preview = ttk.Frame(body, padding=(8, 0, 8, 8))
         preview.pack(side=tk.TOP, fill=tk.X)
-        ttk.Label(preview, text="Pick ROI centre").pack(side=tk.LEFT)
+        ttk.Label(preview, textvariable=self._spotrec_preview_caption_var, justify=tk.LEFT).pack(side=tk.LEFT)
         self._spotrec_preview_label = tk.Label(preview, bg="black")
         self._spotrec_preview_label.pack(side=tk.LEFT, padx=(10, 0))
         self._spotrec_preview_label.bind("<Button-1>", self._on_spotrec_preview_click)
+        options = ttk.Frame(preview, padding=(16, 0))
+        options.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ttk.Label(options, text="Recording plots · individual frames", font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
+        model_row = ttk.Frame(options)
+        model_row.pack(anchor="w", pady=6)
+        ttk.Label(model_row, text="θ medium").pack(side=tk.LEFT)
+        medium = ttk.Combobox(model_row, textvariable=self._intensity_medium_var,
+                             values=("water", "glycerol50"), state="readonly", width=12)
+        medium.pack(side=tk.LEFT, padx=6)
+        medium.bind("<<ComboboxSelected>>", lambda _event: self._spotrec_refresh_plots())
+        ttk.Label(model_row, text="Spectrum signal").pack(side=tk.LEFT, padx=(10, 0))
+        spectrum = ttk.Combobox(model_row, textvariable=self._spotrec_spectrum_source_var,
+                               values=("φ", "r", "Intensity", "X", "Y"), state="readonly", width=10)
+        spectrum.pack(side=tk.LEFT, padx=6)
+        spectrum.bind("<<ComboboxSelected>>", lambda _event: self._spotrec_refresh_plots())
+        ttk.Label(options, textvariable=self._spotrec_plot_info_var, wraplength=650, justify=tk.LEFT).pack(anchor="w", pady=6)
+        ttk.Label(options, text="φ is azimuth; θ is tilt from the surface normal.\n"
+                  "Time traces use individual frames, without averaging.\n"
+                  "See the guide for spectrum and motion diagnostics.",
+                  wraplength=650, justify=tk.LEFT).pack(anchor="w", pady=6)
 
-        plots = ttk.Frame(parent, padding=8)
+        plots = ttk.Frame(body, padding=8)
         plots.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         plots.columnconfigure(0, weight=1)
         plots.columnconfigure(1, weight=1)
@@ -2470,28 +2424,22 @@ class BasicVideoPlayer:
         plots.rowconfigure(0, weight=1)
         plots.rowconfigure(1, weight=1)
 
-        self._spotrec_xy_label = ttk.Label(plots)
-        self._spotrec_xy_label.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
-        self._spotrec_phi_label = ttk.Label(plots)
-        self._spotrec_phi_label.grid(row=0, column=1, sticky="nsew", padx=(8, 8), pady=(0, 8))
+        for index, key in enumerate(recording_diagnostics.PLOT_KEYS):
+            label = ttk.Label(plots)
+            label.grid(row=index//3, column=index%3, sticky="nw", padx=4, pady=4)
+            self._spotrec_plot_labels[key] = label
 
-        self._spotrec_fft_label = ttk.Label(plots)
-        self._spotrec_fft_label.grid(row=0, column=2, sticky="nsew", padx=(8, 0), pady=(0, 8))
-        dir_frame = ttk.Frame(plots)
-        dir_frame.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
-        ttk.Label(dir_frame, textvariable=self._spotrec_dir_var).pack(side=tk.TOP, anchor="w")
-        ttk.Label(
-            dir_frame,
-            textvariable=self._spotrec_brownian_var,
-            wraplength=320,
-            justify="left",
-        ).pack(side=tk.TOP, anchor="w", pady=(2, 6))
-        self._spotrec_dir_label = ttk.Label(dir_frame)
-        self._spotrec_dir_label.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-
-        self._spotrec_hand_label = ttk.Label(plots)
-        self._spotrec_hand_label.grid(row=1, column=1, sticky="nsew", padx=(8, 8), pady=(0, 8))
-        ttk.Frame(plots).grid(row=1, column=2, sticky="nsew")
+    def _on_spotrec_plots_wheel(self, event):
+        widget = event.widget
+        if widget.winfo_class() in ("TCombobox", "Spinbox", "TSpinbox", "Scale", "TScale"):
+            return
+        while widget is not None:
+            if widget is self._spotrec_plots_canvas:
+                if event.delta:
+                    self._spotrec_plots_canvas.yview_scroll(-3 if event.delta > 0 else 3, "units")
+                    return "break"
+                return
+            widget = widget.master
 
     def _on_tab_changed(self, _event=None) -> None:
         # Keep live feed active for live + spot examine tabs.
@@ -2518,6 +2466,8 @@ class BasicVideoPlayer:
             ):
                 self._start_live_feed()
             self._start_spotrec_preview_loop()
+            if len(self._spotrec_xy_series) and not self._spotrec_running and self._spotrec_proc is None:
+                self._spotrec_refresh_plots()
         if current == str(getattr(self, "_live_tab", "")):
             self._sync_live_zoom_center_to_selected_spot(reset_xy=True)
 
@@ -2532,518 +2482,6 @@ class BasicVideoPlayer:
         self._selected_center_override = (float(cx), float(cy))
         self._selected_center_source = str(source)
 
-    def _stationary_local_brightness(
-        self, gray_frame: np.ndarray, center: tuple[float, float], size: int = 7
-    ) -> float:
-        if gray_frame is None or gray_frame.ndim != 2:
-            return 0.0
-        win = self._extract_window(gray_frame, center[0], center[1], int(size))
-        if win is None or win.size == 0:
-            return 0.0
-        return float(np.mean(win))
-
-    def _stationary_seed_candidates_from_brightness(self) -> list[tuple[float, float]]:
-        """
-        Build stationary-capture candidates.
-
-        Prefer the already-detected spot list from fetch-frame / spot analysis when it
-        exists, because that is the workflow used to decide which rods should be passed
-        into the stationary review/capture step. Fall back to brightness-only seeding
-        from the raw grayscale frame when no analyzed spot list is available.
-        """
-        gray = None
-        if self._overlay_base_frame is not None and getattr(self._overlay_base_frame, "ndim", 0) == 2:
-            gray = self._overlay_base_frame
-        elif self.last_frame_gray is not None and getattr(self.last_frame_gray, "ndim", 0) == 2:
-            gray = self.last_frame_gray
-        if gray is None:
-            return []
-
-        h, w = gray.shape
-        edge = int(self.EDGE_EXCLUDE_PX)
-
-        # Preferred path: use spots already found in the fetched/frame-analysis stage.
-        spot_seed_src = list(self._spot_centers) if self._spot_centers else []
-        if spot_seed_src:
-            min_sep = max(2.0, 0.5 * float(self._spot_window_size))
-            min_sep2 = float(min_sep * min_sep)
-            seeded: list[tuple[float, float]] = []
-            for cx, cy in spot_seed_src:
-                try:
-                    x = float(cx)
-                    y = float(cy)
-                except Exception:
-                    continue
-                if not np.isfinite(x) or not np.isfinite(y):
-                    continue
-                if edge > 0 and (
-                    x < float(edge)
-                    or y < float(edge)
-                    or x > float(w - 1 - edge)
-                    or y > float(h - 1 - edge)
-                ):
-                    continue
-                too_close = False
-                for px, py in seeded:
-                    dx = px - x
-                    dy = py - y
-                    if (dx * dx) + (dy * dy) < min_sep2:
-                        too_close = True
-                        break
-                if too_close:
-                    continue
-                seeded.append((x, y))
-                if len(seeded) >= int(self.STATIONARY_MAX_CANDIDATES):
-                    break
-            if seeded:
-                return seeded
-
-        work = np.asarray(gray, dtype=np.uint8)
-        if work.size == 0:
-            return []
-        if cv2 is not None:
-            try:
-                work = cv2.GaussianBlur(
-                    work,
-                    (0, 0),
-                    sigmaX=1.0,
-                    sigmaY=1.0,
-                    borderType=cv2.BORDER_REPLICATE,
-                )
-            except Exception:
-                pass
-
-        try:
-            thr = float(np.percentile(work, float(self.STATIONARY_SEED_BRIGHT_PCT)))
-        except Exception:
-            return []
-
-        mask = (work >= thr).astype(np.uint8)
-        if cv2 is not None:
-            try:
-                kernel = np.ones((3, 3), dtype=np.uint8)
-                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-            except Exception:
-                pass
-        candidates: list[tuple[float, float]] = []
-        if cv2 is not None:
-            try:
-                n_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(
-                    mask, connectivity=8
-                )
-            except Exception:
-                n_labels = 0
-                stats = None
-                centroids = None
-            if n_labels > 1 and stats is not None and centroids is not None:
-                for i in range(1, int(n_labels)):
-                    area = int(stats[i, cv2.CC_STAT_AREA])
-                    if area < int(self.STATIONARY_SEED_MIN_AREA):
-                        continue
-                    cx = float(centroids[i, 0])
-                    cy = float(centroids[i, 1])
-                    if not np.isfinite(cx) or not np.isfinite(cy):
-                        continue
-                    if edge > 0 and (
-                        cx < float(edge)
-                        or cy < float(edge)
-                        or cx > float(w - 1 - edge)
-                        or cy > float(h - 1 - edge)
-                    ):
-                        continue
-                    candidates.append((cx, cy))
-
-        # Fallback: brightest non-overlapping pixels if connected-components was too sparse.
-        if not candidates:
-            ys, xs = np.where(mask > 0)
-            if xs.size > 0:
-                vals = work[ys, xs].astype(np.float32)
-                order = np.argsort(vals)[::-1]
-                min_sep = max(2.0, 0.5 * float(self._spot_window_size))
-                min_sep2 = float(min_sep * min_sep)
-                for j in order:
-                    x = float(xs[j])
-                    y = float(ys[j])
-                    if edge > 0 and (
-                        x < float(edge)
-                        or y < float(edge)
-                        or x > float(w - 1 - edge)
-                        or y > float(h - 1 - edge)
-                    ):
-                        continue
-                    too_close = False
-                    for (cx, cy) in candidates:
-                        dx = cx - x
-                        dy = cy - y
-                        if (dx * dx) + (dy * dy) < min_sep2:
-                            too_close = True
-                            break
-                    if too_close:
-                        continue
-                    candidates.append((x, y))
-                    if len(candidates) >= int(self.STATIONARY_MAX_CANDIDATES):
-                        break
-
-        if len(candidates) > int(self.STATIONARY_MAX_CANDIDATES):
-            scored = [
-                (self._stationary_local_brightness(gray, c, size=7), c)
-                for c in candidates
-            ]
-            scored.sort(key=lambda t: t[0], reverse=True)
-            candidates = [c for _b, c in scored[: int(self.STATIONARY_MAX_CANDIDATES)]]
-        return candidates
-
-    def _stationary_iter_gray_frames(self):
-        if self.source_kind == "avi":
-            with self._gray_lock:
-                frames = list(self._gray_frames)
-            for g in frames:
-                if g is not None and getattr(g, "ndim", 0) == 2:
-                    yield g
-            return
-
-        if self.source_kind != "npy" or self.npy_frames is None:
-            return
-
-        base_dir = Path(self.video_path).parent if self.video_path else None
-        if self.npy_has_frames_dim:
-            n = int(self._playback_frame_count())
-            for i in range(max(0, n)):
-                gray = _to_gray_u8(self.npy_frames[i])
-                if gray is None:
-                    continue
-                if self._source_shape is not None and tuple(gray.shape) != tuple(self._source_shape):
-                    continue
-                yield self._apply_flat_field(gray, base_dir=base_dir)
-            return
-
-        gray = _to_gray_u8(self.npy_frames)
-        if gray is None:
-            return
-        if self._source_shape is not None and tuple(gray.shape) != tuple(self._source_shape):
-            return
-        yield self._apply_flat_field(gray, base_dir=base_dir)
-
-    def _stationary_compute_xy_phi_for_centers(
-        self, centers: list[tuple[float, float]]
-    ) -> tuple[list[list[tuple[float, float]]], list[list[float]], int]:
-        xy_all = [[] for _ in centers]
-        phi_all = [[] for _ in centers]
-        if not centers:
-            return (xy_all, phi_all, 0)
-
-        shape = self._source_shape
-        if shape is None:
-            if self.last_frame_gray is not None and getattr(self.last_frame_gray, "ndim", 0) == 2:
-                shape = self.last_frame_gray.shape
-            elif self._overlay_base_frame is not None and getattr(self._overlay_base_frame, "ndim", 0) == 2:
-                shape = self._overlay_base_frame.shape
-        if shape is None:
-            return (xy_all, phi_all, 0)
-
-        h, w = int(shape[0]), int(shape[1])
-        win_raw = max(2, int(round(self._spot_window_size)))
-        if (win_raw % 2) != 0:
-            win_raw -= 1
-        half = win_raw // 2
-
-        bounds: list[tuple[int, int, int, int]] = []
-        for cx, cy in centers:
-            ix = int(round(float(cx)))
-            iy = int(round(float(cy)))
-            x0 = max(0, ix - half)
-            y0 = max(0, iy - half)
-            x1 = min(w, x0 + win_raw)
-            y1 = min(h, y0 + win_raw)
-            bounds.append((x0, x1, y0, y1))
-
-        frames_used = 0
-        for gray in self._stationary_iter_gray_frames():
-            for i, (x0, x1, y0, y1) in enumerate(bounds):
-                try:
-                    raw_win = np.asarray(gray[y0:y1, x0:x1])
-                    x, y, phi, _ = self._xy_phi_stats_from_raw_window(
-                        raw_win, origin_x=int(x0), origin_y=int(y0)
-                    )
-                    xy_all[i].append((float(x), float(y)))
-                    phi_all[i].append(float(phi))
-                except Exception:
-                    continue
-            frames_used += 1
-        return (xy_all, phi_all, frames_used)
-
-    def _stationary_series_metrics(self, series: list[tuple[float, float]]) -> Optional[dict]:
-        if not series:
-            return None
-        arr = np.asarray(series, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] < 1:
-            return None
-        x = arr[:, 0]
-        y = arr[:, 1]
-        r = np.sqrt((x * x) + (y * y))
-        spread_x, spread_y, spread_max = self._stationary_xy_percentile_spread(series)
-        return {
-            "n_frames": int(arr.shape[0]),
-            "r_mean": float(np.mean(r)),
-            "r_std": float(np.std(r)),
-            "xy_p14_p86_spread_x": float(spread_x),
-            "xy_p14_p86_spread_y": float(spread_y),
-            "motion": float(spread_max),
-        }
-
-    def _refresh_stationary_candidates(self, preserve_selection: bool = True) -> None:
-        bright_min = self._parse_float(self._stationary_brightness_min_var.get())
-        r_min = self._parse_float(self._stationary_r_min_var.get())
-        motion_max = self._parse_float(self._stationary_motion_max_var.get())
-        if bright_min is None or r_min is None or motion_max is None:
-            messagebox.showerror(
-                "Stationary rods",
-                "Brightness / mean r / max XY p86-p14 must all be numeric.",
-            )
-            return
-        if bright_min < 0.0:
-            messagebox.showerror("Stationary rods", "Min brightness must be >= 0.")
-            return
-        if r_min < 0.0:
-            messagebox.showerror("Stationary rods", "Min mean r must be >= 0.")
-            return
-        if motion_max < 0.0:
-            messagebox.showerror("Stationary rods", "Max XY p86-p14 must be >= 0.")
-            return
-
-        seed_centers = self._stationary_seed_candidates_from_brightness()
-        frame_ref = self._overlay_base_frame
-        if frame_ref is None or getattr(frame_ref, "ndim", 0) != 2:
-            frame_ref = self.last_frame_gray
-        if frame_ref is None or getattr(frame_ref, "ndim", 0) != 2:
-            frame_ref = np.zeros((1, 1), dtype=np.uint8)
-
-        candidates = []
-        keep_r = 0
-        frames_used = 0
-
-        # Preferred path: use the already-computed fetched-frame spot trajectories.
-        # This is the direct "find bright rods, then filter by XY variation" workflow.
-        use_existing_series = (
-            bool(self._spot_centers_all)
-            and bool(self._spot_xy_series_all)
-            and (len(self._spot_centers_all) == len(self._spot_xy_series_all))
-        )
-        if use_existing_series:
-            phi_all_existing = (
-                list(self._spot_phi_series_all)
-                if self._spot_phi_series_all and len(self._spot_phi_series_all) == len(self._spot_centers_all)
-                else []
-            )
-            for i, center in enumerate(self._spot_centers_all):
-                b = self._stationary_local_brightness(frame_ref, center, size=7)
-                if float(b) < float(bright_min):
-                    continue
-                xy_series = list(self._spot_xy_series_all[i]) if i < len(self._spot_xy_series_all) else []
-                m = self._stationary_series_metrics(xy_series)
-                if m is None:
-                    continue
-                frames_used = max(frames_used, int(m["n_frames"]))
-                if int(m["n_frames"]) < int(self.STATIONARY_MIN_FRAMES):
-                    continue
-                if float(m["r_mean"]) < float(r_min):
-                    continue
-                keep_r += 1
-                if float(m["motion"]) > float(motion_max):
-                    continue
-                candidates.append(
-                    {
-                        "center": center,
-                        "brightness": float(b),
-                        "xy": xy_series,
-                        "phi": (
-                            list(phi_all_existing[i])
-                            if i < len(phi_all_existing) and isinstance(phi_all_existing[i], list)
-                            else []
-                        ),
-                        "r_mean": float(m["r_mean"]),
-                        "r_std": float(m["r_std"]),
-                        "motion": float(m["motion"]),
-                        "xy_p14_p86_spread_x": float(m["xy_p14_p86_spread_x"]),
-                        "xy_p14_p86_spread_y": float(m["xy_p14_p86_spread_y"]),
-                        "n_frames": int(m["n_frames"]),
-                    }
-                )
-        else:
-            bright_centers: list[tuple[float, float]] = []
-            bright_vals: list[float] = []
-            for center in seed_centers:
-                b = self._stationary_local_brightness(frame_ref, center, size=7)
-                if float(b) >= float(bright_min):
-                    bright_centers.append(center)
-                    bright_vals.append(float(b))
-
-            xy_all, phi_all, frames_used = self._stationary_compute_xy_phi_for_centers(bright_centers)
-
-            for i, center in enumerate(bright_centers):
-                xy_series = list(xy_all[i]) if i < len(xy_all) else []
-                m = self._stationary_series_metrics(xy_series)
-                if m is None:
-                    continue
-                if int(m["n_frames"]) < int(self.STATIONARY_MIN_FRAMES):
-                    continue
-                if float(m["r_mean"]) < float(r_min):
-                    continue
-                keep_r += 1
-                if float(m["motion"]) > float(motion_max):
-                    continue
-                candidates.append(
-                    {
-                        "center": center,
-                        "brightness": float(bright_vals[i]) if i < len(bright_vals) else 0.0,
-                        "xy": xy_series,
-                        "phi": list(phi_all[i]) if i < len(phi_all) else [],
-                        "r_mean": float(m["r_mean"]),
-                        "r_std": float(m["r_std"]),
-                        "motion": float(m["motion"]),
-                        "xy_p14_p86_spread_x": float(m["xy_p14_p86_spread_x"]),
-                        "xy_p14_p86_spread_y": float(m["xy_p14_p86_spread_y"]),
-                        "n_frames": int(m["n_frames"]),
-                    }
-                )
-
-        # Brightness leads the ordering; motion is only a final stationary filter.
-        candidates.sort(
-            key=lambda c: (
-                -float(c["brightness"]),
-                -float(c["r_mean"]),
-                float(c["motion"]),
-            )
-        )
-        self._stationary_candidates = candidates
-        self._stationary_idx = 0
-
-        if hasattr(self, "bottom_var"):
-            if use_existing_series:
-                self.bottom_var.set(
-                    f"Stationary pipeline (fetched XY): spots {len(self._spot_centers_all)}, "
-                    f"r {keep_r}, final {len(candidates)} (frames≈{frames_used})."
-                )
-            else:
-                self.bottom_var.set(
-                    f"Stationary pipeline (brightness-seeded): seeds {len(seed_centers)}, bright {len(bright_centers)}, "
-                    f"r {keep_r}, final {len(candidates)} (frames={frames_used})."
-                )
-
-        if not candidates:
-            if self._selected_center_source == "stationary":
-                self._set_selected_center_override(None, source="analysis")
-            self._update_stationary_view()
-            self._update_spotrec_label()
-            self._spotrec_update_preview(gray_frame=self._live_last_frame)
-            return
-
-        target_idx = 0
-        if preserve_selection and self._selected_center_source == "stationary":
-            ov = self._selected_center_override
-            if ov is not None:
-                ov_key = self._spot_center_key(ov)
-                for i, c in enumerate(candidates):
-                    if self._spot_center_key(c["center"]) == ov_key:
-                        target_idx = i
-                        break
-
-        self._select_stationary_spot(target_idx)
-
-    def _update_stationary_view(self) -> None:
-        n = len(self._stationary_candidates)
-        if n <= 0:
-            self._stationary_status_var.set("Stationary 0 / 0")
-            self._stationary_metrics_var.set("No stationary candidates found.")
-            if self._stationary_prev_btn is not None:
-                self._stationary_prev_btn.configure(state=tk.DISABLED)
-            if self._stationary_next_btn is not None:
-                self._stationary_next_btn.configure(state=tk.DISABLED)
-            if self._stationary_spot_img_label is not None:
-                self._stationary_spot_img_label.configure(image="")
-            if self._stationary_xy_label is not None:
-                self._stationary_xy_label.configure(image="")
-            if self._stationary_phi_label is not None:
-                self._stationary_phi_label.configure(image="")
-            self._stationary_spot_ref = None
-            self._stationary_xy_ref = None
-            self._stationary_phi_ref = None
-            return
-
-        self._stationary_idx = max(0, min(int(self._stationary_idx), n - 1))
-        c = self._stationary_candidates[self._stationary_idx]
-        self._stationary_status_var.set(f"Stationary {self._stationary_idx + 1} / {n}")
-        self._stationary_metrics_var.set(
-            f"bright={float(c.get('brightness', 0.0)):.1f}  "
-            f"mean r={float(c['r_mean']):.3f}  std(r)={float(c['r_std']):.3f}  "
-            f"max XY p86-p14={float(c['motion']):.3f}  frames={int(c['n_frames'])}"
-        )
-        if self._stationary_prev_btn is not None:
-            self._stationary_prev_btn.configure(state=tk.NORMAL)
-        if self._stationary_next_btn is not None:
-            self._stationary_next_btn.configure(state=tk.NORMAL)
-
-        if self._s_map is not None and self._stationary_spot_img_label is not None:
-            cx, cy = c["center"]
-            win = self._extract_window(self._s_map, cx, cy, int(self._spot_window_size))
-            win_u8 = detect_spinners.to_u8_preview(win, lo_pct=0.0, hi_pct=100.0)
-            size_px = int(self._spot_window_size) * int(self._spot_scale)
-            img = Image.fromarray(win_u8).resize((size_px, size_px), resample=Image.NEAREST).convert("RGB")
-            img_tk = ImageTk.PhotoImage(img)
-            self._stationary_spot_img_label.configure(image=img_tk)
-            self._stationary_spot_ref = img_tk
-        elif self._stationary_spot_img_label is not None:
-            self._stationary_spot_img_label.configure(image="")
-            self._stationary_spot_ref = None
-
-        if self._stationary_xy_label is not None:
-            xy_img = self._make_xy_scatter_image(c["xy"])
-            xy_tk = ImageTk.PhotoImage(xy_img)
-            self._stationary_xy_label.configure(image=xy_tk)
-            self._stationary_xy_ref = xy_tk
-
-        if self._stationary_phi_label is not None:
-            phi_img = self._make_phi_plot_image(c["phi"], self.source_fps)
-            phi_tk = ImageTk.PhotoImage(phi_img)
-            self._stationary_phi_label.configure(image=phi_tk)
-            self._stationary_phi_ref = phi_tk
-
-    def _select_stationary_spot(self, idx: int) -> None:
-        if not self._stationary_candidates:
-            self._update_stationary_view()
-            return
-        self._stationary_idx = max(0, min(int(idx), len(self._stationary_candidates) - 1))
-        c = self._stationary_candidates[self._stationary_idx]
-        center = c["center"]
-        self._set_selected_center_override(center, source="stationary")
-        self._set_live_zoom_center(center, reset_xy=bool(self._live_running))
-
-        # If this spot is present in the currently filtered analysis list,
-        # keep both views aligned on the same index.
-        key = self._spot_center_key(center)
-        hit_idx = None
-        for i, pt in enumerate(self._spot_centers):
-            if self._spot_center_key(pt) == key:
-                hit_idx = i
-                break
-        if hit_idx is not None:
-            self._spot_idx = int(hit_idx)
-            self._update_spot_view()
-            self._rebuild_smap_overlay()
-
-        self._update_stationary_view()
-        self._update_spotrec_label()
-        self._spotrec_update_preview(gray_frame=self._live_last_frame)
-
-    def _prev_stationary_spot(self) -> None:
-        if not self._stationary_candidates:
-            return
-        self._select_stationary_spot((int(self._stationary_idx) - 1) % len(self._stationary_candidates))
-
-    def _next_stationary_spot(self) -> None:
-        if not self._stationary_candidates:
-            return
-        self._select_stationary_spot((int(self._stationary_idx) + 1) % len(self._stationary_candidates))
 
     def _recordings_day_dir(self) -> Path:
         out = self._session_dir()
@@ -3058,7 +2496,7 @@ class BasicVideoPlayer:
 
     def _acquisition_busy(self) -> bool:
         return bool(self._fetch_busy or self._spotrec_running or self._spotrec_proc is not None
-                    or self._live_capture_running or self._stationary_capture_running
+                    or self._live_capture_running
                     or self._live_intensity_running)
 
     def _change_experiment(self, _event=None) -> None:
@@ -3075,17 +2513,13 @@ class BasicVideoPlayer:
         if self._acquisition_busy():
             messagebox.showinfo("Session", "Stop recording/analysis before changing the session folder.")
             return
-        path = filedialog.askdirectory(title="Choose recording folder (frames / backgrounds / spots / stationary)",
+        path = filedialog.askdirectory(title="Choose recording folder (frames / backgrounds / spots)",
                                        initialdir=str(self._session_dir()))
         if path:
             self._session_root_override = Path(path)
             self._sync_capture_conditions()
             self._refresh_save_dir_labels()
 
-    def _stationary_dataset_root_dir(self) -> Path:
-        out = self._session_dir() / "stationary"
-        out.mkdir(parents=True, exist_ok=True)
-        return out
 
     def _fetch_save_dir(self) -> Path:
         out = self._session_dir() / "frames"
@@ -3104,10 +2538,6 @@ class BasicVideoPlayer:
         except Exception:
             self._fetch_save_dir_var.set("Save: -")
         try:
-            self._stationary_save_dir_var.set(f"Save root: {self._stationary_dataset_root_dir()}")
-        except Exception:
-            self._stationary_save_dir_var.set("Save root: -")
-        try:
             self._spotrec_save_dir_var.set(f"Save: {self._spotrec_save_dir()}")
         except Exception:
             self._spotrec_save_dir_var.set("Save: -")
@@ -3115,8 +2545,6 @@ class BasicVideoPlayer:
     def _choose_fetch_save_dir(self) -> None:
         self._choose_session_dir()
 
-    def _choose_stationary_save_dir(self) -> None:
-        self._choose_session_dir()
 
     def _choose_spotrec_save_dir(self) -> None:
         self._choose_session_dir()
@@ -3305,8 +2733,7 @@ class BasicVideoPlayer:
             if arr.ndim != 2 or arr.size <= 0:
                 return None
             vals = arr.astype(np.float64, copy=False).ravel()
-            vmax = int(np.nanmax(vals)) if vals.size else 255
-            vmax = max(15, min(4095, vmax))
+            vmax = 255
             bins = 64
             hist, _ = np.histogram(vals, bins=bins, range=(0, vmax + 1))
             w = int(self._live_zoom_output_px)
@@ -3381,34 +2808,6 @@ class BasicVideoPlayer:
         work = np.clip(work, 0.0, 255.0)
         return work.astype(np.uint8, copy=False)
 
-    def _stationary_xy_phi_from_stack(
-        self, arr: np.ndarray, roi_meta: dict
-    ) -> tuple[list[tuple[float, float]], list[float], list[float]]:
-        xy_series: list[tuple[float, float]] = []
-        phi_series: list[float] = []
-        pass_fraction_series: list[float] = []
-        arr = self._strip_phase_marker_frame(arr, roi_meta=roi_meta)
-        if arr is None or arr.ndim < 3:
-            return (xy_series, phi_series, pass_fraction_series)
-        total = int(arr.shape[0])
-        if total <= 0:
-            return (xy_series, phi_series, pass_fraction_series)
-
-        roi_raw = int(roi_meta.get("win_raw", int(roi_meta.get("w", 10))))
-        roi_raw = max(2, int(roi_raw))
-        if (roi_raw % 2) != 0:
-            roi_raw -= 1
-        for i in range(total):
-            try:
-                xv, yv, phi, pass_fraction = self._xy_phi_stats_from_frame(
-                    gray=np.asarray(arr[i]), roi_meta=roi_meta, win_raw=roi_raw
-                )
-            except Exception:
-                continue
-            xy_series.append((float(xv), float(yv)))
-            phi_series.append(float(phi))
-            pass_fraction_series.append(float(pass_fraction))
-        return (xy_series, phi_series, pass_fraction_series)
 
     def _xy_phi_stats_from_channel_windows(
         self,
@@ -3492,7 +2891,7 @@ class BasicVideoPlayer:
         win_raw: int,
         center: Optional[tuple[float, float]] = None,
     ) -> tuple[float, float, float]:
-        # Shared reduction path used by spot inspection and stationary-capture post-analysis.
+        # Shared reduction path for live preview and spot recording.
         x, y, phi, _ = self._xy_phi_stats_from_frame(
             gray=gray, roi_meta=roi_meta, win_raw=win_raw, center=center
         )
@@ -3510,7 +2909,14 @@ class BasicVideoPlayer:
         else:
             g = gray
 
-        gh, gw = int(g.shape[0]), int(g.shape[1])
+        x0, y0, x1, y1 = self._frame_extraction_bounds(g.shape, roi_meta, win_raw, center)
+        raw_win = np.asarray(g[y0:y1, x0:x1])
+        return self._xy_phi_stats_from_raw_window(raw_win, origin_x=int(x0), origin_y=int(y0))
+
+    @staticmethod
+    def _frame_extraction_bounds(shape, roi_meta, win_raw, center=None):
+        """The same sensor-pixel window for analysis and the recording preview."""
+        gh, gw = int(shape[0]), int(shape[1])
         win_raw = max(2, int(win_raw))
         if (win_raw % 2) != 0:
             win_raw -= 1
@@ -3538,8 +2944,7 @@ class BasicVideoPlayer:
         y0 = max(0, y0)
         x1 = min(gw, x1)
         y1 = min(gh, y1)
-        raw_win = np.asarray(g[y0:y1, x0:x1])
-        return self._xy_phi_stats_from_raw_window(raw_win, origin_x=int(x0), origin_y=int(y0))
+        return x0, y0, x1, y1
 
     def _live_theta_text_for_center(self, gray: np.ndarray, center: tuple[float, float]) -> str:
         try:
@@ -3569,7 +2974,7 @@ class BasicVideoPlayer:
             xv, yv, phi = self._xy_phi_from_frame(
                 gray=gray_arr,
                 roi_meta=None,
-                win_raw=int(self.STATIONARY_REC_MAX_ROI_RAW),
+                win_raw=int(self.ROI_SIZE_DEFAULT),
                 center=center,
             )
             r_val = float(np.hypot(xv, yv))
@@ -3587,60 +2992,9 @@ class BasicVideoPlayer:
         except Exception:
             return "Theta: invalid | r=nan | phi=nan deg"
 
-    def _stationary_series_full_metrics(self, series: list[tuple[float, float]]) -> dict:
-        if not series:
-            return {
-                "n_frames": 0,
-                "range_x": 0.0,
-                "range_y": 0.0,
-                "xy_p14_p86_spread_x": 0.0,
-                "xy_p14_p86_spread_y": 0.0,
-                "xy_p14_p86_spread_max": 0.0,
-                "motion_max_axis_range": 0.0,
-                "motion_metric": "max(p86-p14 for X,Y)",
-                "r_mean": 0.0,
-                "r_std": 0.0,
-                "r_min": 0.0,
-                "r_max": 0.0,
-            }
-        arr = np.asarray(series, dtype=np.float32)
-        x = arr[:, 0]
-        y = arr[:, 1]
-        r = np.sqrt((x * x) + (y * y))
-        range_x = float(np.max(x) - np.min(x))
-        range_y = float(np.max(y) - np.min(y))
-        spread_x, spread_y, spread_max = self._stationary_xy_percentile_spread(series)
-        return {
-            "n_frames": int(arr.shape[0]),
-            "range_x": range_x,
-            "range_y": range_y,
-            "xy_p14_p86_spread_x": float(spread_x),
-            "xy_p14_p86_spread_y": float(spread_y),
-            "xy_p14_p86_spread_max": float(spread_max),
-            "motion_max_axis_range": float(spread_max),
-            "motion_metric": "max(p86-p14 for X,Y)",
-            "r_mean": float(np.mean(r)),
-            "r_std": float(np.std(r)),
-            "r_min": float(np.min(r)),
-            "r_max": float(np.max(r)),
-        }
-
-    def _stationary_xy_percentile_spread(
-        self, series: list[tuple[float, float]]
-    ) -> tuple[float, float, float]:
-        if not series:
-            return 0.0, 0.0, 0.0
-        arr = np.asarray(series, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] < 1:
-            return 0.0, 0.0, 0.0
-        x = arr[:, 0]
-        y = arr[:, 1]
-        spread_x = float(np.percentile(x, 86.0) - np.percentile(x, 14.0))
-        spread_y = float(np.percentile(y, 86.0) - np.percentile(y, 14.0))
-        return spread_x, spread_y, float(max(spread_x, spread_y))
 
     def _roi_from_target_center(self, center: tuple[float, float], roi_raw: int) -> dict:
-        # Shared camera-ROI placement rule used by Spot inspection and stationary capture.
+        # Shared camera-ROI placement rule for the live analyser and spot recording.
         cx, cy = center
         roi_raw = max(2, int(roi_raw))
         if (roi_raw % 2) != 0:
@@ -3666,454 +3020,6 @@ class BasicVideoPlayer:
             "phase_x": int(x) % 2,
             "phase_y": int(y) % 2,
         }
-
-    def _capture_stationary_mode(
-        self,
-        center: tuple[float, float],
-        out_path: Path,
-        roi_raw: int,
-        n_frames: int,
-        exp_ms: Optional[float],
-        gain_analog: Optional[float],
-        gain_digital: Optional[float],
-        requested_fps: Optional[float],
-        mode_name: str,
-        requested_duration_s: Optional[float],
-        subtract_background: bool = False,
-        sound_meta: Optional[dict] = None,
-    ) -> dict:
-        roi_req = self._roi_from_target_center(center=center, roi_raw=int(roi_raw))
-        cx = float(roi_req["cx"])
-        cy = float(roi_req["cy"])
-        x = int(roi_req["x"])
-        y = int(roi_req["y"])
-        w_cam = int(roi_req["w"])
-        h_cam = int(roi_req["h"])
-        roi_raw = int(roi_req["roi_raw"])
-        n_frames = max(1, int(n_frames))
-        script = Path(__file__).resolve().parent / "fetch_frames.py"
-
-        def _run_fetch(req_fps: Optional[float]) -> tuple[Path, Optional[float], object, object, object, object, object, dict]:
-            args = [
-                sys.executable,
-                str(script),
-                "--out-dir",
-                str(out_path.parent),
-                "--out-path",
-                str(out_path),
-                "--roi",
-                str(x),
-                str(y),
-                str(w_cam),
-                str(h_cam),
-                "--json",
-                "--n-frames",
-                str(n_frames),
-                "--stop-after",
-                str(n_frames),
-            ]
-            if req_fps is not None and float(req_fps) > 0.0:
-                args.extend(["--fps", str(float(req_fps))])
-            if exp_ms is not None and float(exp_ms) > 0.0:
-                args.extend(["--exp-ms", str(float(exp_ms))])
-            if gain_analog is not None:
-                args.extend(["--gain-analog", str(float(gain_analog))])
-            if gain_digital is not None:
-                args.extend(["--gain-digital", str(float(gain_digital))])
-            if bool(subtract_background):
-                args.extend(self._background_capture_args())
-            proc = subprocess.run(args, capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout or "").strip()
-                raise RuntimeError(err or f"{mode_name} capture failed.")
-            payload = (proc.stdout or "").strip().splitlines()
-            if not payload:
-                raise RuntimeError(f"{mode_name} recorder produced no output.")
-            try:
-                data = json.loads(payload[-1])
-                path_l = Path(str(data.get("path", "")))
-                actual_fps_l = data.get("actual_fps")
-                actual_fps_l = float(actual_fps_l) if actual_fps_l is not None else None
-                roi_l = data.get("roi")
-                timing_l = data.get("timing")
-                gains_l = data.get("gains")
-                max_raw_l = data.get("max_raw_value")
-                max_saved_l = data.get("max_saved_value")
-                return path_l, actual_fps_l, roi_l, timing_l, gains_l, max_raw_l, max_saved_l, data
-            except Exception as e:
-                raise RuntimeError(f"{mode_name} output parse failed: {e}")
-
-        path, actual_fps, roi, timing_info, gains_info, max_raw_value, max_saved_value, fetch_data = _run_fetch(requested_fps)
-
-        if not path.exists():
-            raise RuntimeError(f"{mode_name} recording file missing.")
-        try:
-            if path.resolve() != out_path.resolve():
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(path, out_path)
-                path = out_path
-        except Exception:
-            # Best effort: keep using the produced path if move/replace fails.
-            pass
-
-        arr = np.load(path, allow_pickle=False)
-        total = int(arr.shape[0]) if arr.ndim >= 3 else 0
-        if total <= 0:
-            raise RuntimeError(f"{mode_name} capture produced 0 frames.")
-        roi_meta = {
-            "x": int(x),
-            "y": int(y),
-            "w": int(w_cam),
-            "h": int(h_cam),
-            "cx": float(cx),
-            "cy": float(cy),
-            "win_raw": int(roi_raw),
-            "phase_x": int(x) % 2,
-            "phase_y": int(y) % 2,
-        }
-        if isinstance(roi, dict):
-            try:
-                rx = roi.get("OffsetX", roi.get("x"))
-                ry = roi.get("OffsetY", roi.get("y"))
-                rw = roi.get("Width", roi.get("w"))
-                rh = roi.get("Height", roi.get("h"))
-                if rx is not None:
-                    roi_meta["x"] = int(round(float(rx)))
-                if ry is not None:
-                    roi_meta["y"] = int(round(float(ry)))
-                if rw is not None:
-                    roi_meta["w"] = int(round(float(rw)))
-                if rh is not None:
-                    roi_meta["h"] = int(round(float(rh)))
-                roi_meta["phase_x"] = int(roi_meta.get("x", 0)) % 2
-                roi_meta["phase_y"] = int(roi_meta.get("y", 0)) % 2
-            except Exception:
-                pass
-
-        arr = self._strip_phase_marker_frame(arr, roi_meta=roi_meta)
-        xy_series, phi_series, pass_fraction_series = self._stationary_xy_phi_from_stack(arr, roi_meta)
-        stats = self._stationary_series_full_metrics(xy_series)
-        theta_stats = self._theta_models_from_r(float(stats.get("r_mean", 0.0)))
-        valid_fraction_mean = (
-            float(np.mean(pass_fraction_series)) if pass_fraction_series else None
-        )
-        fps_for_duration = (
-            float(actual_fps)
-            if actual_fps is not None and actual_fps > 0.0
-            else (float(requested_fps) if requested_fps is not None and requested_fps > 0.0 else None)
-        )
-        duration_s = (
-            (float(stats["n_frames"]) / float(fps_for_duration))
-            if fps_for_duration is not None and fps_for_duration > 0.0
-            else None
-        )
-        bg_meta = self._background_metadata(
-            bool(subtract_background),
-            actual=fetch_data.get("background_subtracted"),
-            profile_path=fetch_data.get("background_profile_path"),
-            profile_info=fetch_data,
-        )
-        sound_meta = dict(sound_meta or self._sound_metadata())
-
-        mode_meta = {
-            "mode_name": mode_name,
-            "npy_file": path.name,
-            "center_px": {"x": float(cx), "y": float(cy)},
-            "sound": sound_meta,
-            "background": bg_meta,
-            "requested": {
-                "fps": (float(requested_fps) if requested_fps is not None else None),
-                "exp_ms": (float(exp_ms) if exp_ms is not None else None),
-                "gain_analog": (float(gain_analog) if gain_analog is not None else None),
-                "gain_digital": (float(gain_digital) if gain_digital is not None else None),
-                "duration_s": (
-                    float(requested_duration_s) if requested_duration_s is not None else None
-                ),
-                "target_frames": int(n_frames),
-                "fov_raw_px": int(roi_raw),
-                "background_subtract_requested": bool(subtract_background),
-            },
-            "actual": {
-                "fps": (float(actual_fps) if actual_fps is not None else None),
-                "fps_request_fallback_to_auto": False,
-                "frames": int(stats["n_frames"]),
-                "duration_s": (float(duration_s) if duration_s is not None else None),
-                "timing_snapshot": (dict(timing_info) if isinstance(timing_info, dict) else timing_info),
-                "gains_snapshot": (dict(gains_info) if isinstance(gains_info, dict) else gains_info),
-                "max_raw_value": (
-                    int(max_raw_value) if max_raw_value is not None else None
-                ),
-                "max_saved_value": (
-                    int(max_saved_value) if max_saved_value is not None else None
-                ),
-                "raw_peak": fetch_data.get("raw_peak"),
-                "background_subtracted": fetch_data.get("background_subtracted"),
-                "background_profile_path": fetch_data.get("background_profile_path"),
-                "background_profile_source_path": fetch_data.get("background_profile_source_path"),
-                "background_profile_sha256": fetch_data.get("background_profile_sha256"),
-                "phase_marker_appended": fetch_data.get("phase_marker_appended"),
-                "max_pixel_value": (
-                    float(np.max(arr)) if getattr(arr, "size", 0) else None
-                ),
-                "saturation_value": 255 if arr.dtype == np.uint8 else 4095,
-                "fraction_saturated": (
-                    float(np.mean(arr >= (255 if arr.dtype == np.uint8 else 4095)))
-                    if arr.size and not fetch_data.get("background_subtracted") else None
-                ),
-                "intensity_p98": (
-                    float(np.percentile(arr, 98.0)) if getattr(arr, "size", 0) else None
-                ),
-                "valid_pixel_fraction_mean": valid_fraction_mean,
-                "roi": roi_meta,
-            },
-            "xy_metrics": stats,
-            "theta_estimate": theta_stats,
-            "xy_series": [[float(a), float(b)] for (a, b) in xy_series],
-            "phi_series": [float(v) for v in phi_series],
-            "pass_fraction_series": [float(v) for v in pass_fraction_series],
-        }
-        meta_path = path.with_name(path.stem + "_meta.json")
-        self._write_json_atomic(meta_path, mode_meta)
-        self._write_recording_sidecar(
-            path,
-            recording_type=f"stationary_{mode_name}",
-            requested=mode_meta.get("requested"),
-            actual=mode_meta.get("actual"),
-            roi=roi_meta,
-            rod_location={"center_px": {"x": float(cx), "y": float(cy)}},
-            background=bg_meta,
-            sound=sound_meta,
-            extra={
-                "mode_metadata_file": meta_path.name,
-                "xy_metrics": stats,
-                "theta_estimate": theta_stats,
-            },
-        )
-        return mode_meta
-
-    def _stationary_capture_parse_config(self) -> Optional[dict]:
-        exp_max = self._parse_float(self._stationary_capture_max_exp_ms_var.get())
-        gain_analog = self._parse_float(self._stationary_capture_gain_analog_var.get())
-        dur_max = self._parse_float(self._stationary_capture_max_duration_s_var.get())
-        max_fps_est = self._parse_float(self._stationary_capture_max_fps_est_var.get())
-
-        if exp_max is None or exp_max <= 0.0:
-            messagebox.showerror("Stationary capture", "Max-fps-mode exposure must be > 0 ms.")
-            return None
-        if gain_analog is None or gain_analog < 0.0:
-            messagebox.showerror("Stationary capture", "Analogue gain must be >= 0.")
-            return None
-        if dur_max is None or dur_max <= 0.0:
-            messagebox.showerror("Stationary capture", "Max-fps-mode duration must be > 0 s.")
-            return None
-        if max_fps_est is None or max_fps_est <= 0.0:
-            messagebox.showerror("Stationary capture", "Max-fps estimate must be > 0.")
-            return None
-
-        nmax = max(1, int(round(float(dur_max) * float(max_fps_est))))
-        subtract_background = bool(self._stationary_capture_background_subtract_var.get())
-        return {
-            "exp_max": float(exp_max),
-            "dur_max": float(dur_max),
-            "gain_analog": float(gain_analog),
-            "gain_digital": float(self.STATIONARY_REC_GAIN_DEFAULT),
-            "max_fps_est": float(max_fps_est),
-            "nmax": int(nmax),
-            "roi_max": int(self.STATIONARY_REC_MAX_ROI_RAW),
-            "subtract_background": bool(subtract_background),
-        }
-
-    def _set_stationary_capture_busy(self, busy: bool) -> None:
-        if self._stationary_capture_selected_btn is not None:
-            self._stationary_capture_selected_btn.configure(
-                state=(tk.DISABLED if busy else tk.NORMAL)
-            )
-        if self._stationary_capture_all_btn is not None:
-            self._stationary_capture_all_btn.configure(
-                state=(tk.DISABLED if busy else tk.NORMAL)
-            )
-
-    def _stationary_capture_selected(self) -> None:
-        if not self._stationary_candidates:
-            messagebox.showerror("Stationary capture", "No stationary rod selected.")
-            return
-        idx = max(0, min(int(self._stationary_idx), len(self._stationary_candidates) - 1))
-        target = dict(self._stationary_candidates[idx])
-        cfg = self._stationary_capture_parse_config()
-        if cfg is None:
-            return
-        self._stationary_capture_targets([target], cfg, capture_label="selected")
-
-    def _stationary_capture_all(self) -> None:
-        if not self._stationary_candidates:
-            messagebox.showerror("Stationary capture", "No stationary rods available.")
-            return
-        cfg = self._stationary_capture_parse_config()
-        if cfg is None:
-            return
-        targets = [dict(c) for c in self._stationary_candidates]
-        self._stationary_capture_targets(targets, cfg, capture_label="all")
-
-    def _stationary_capture_targets(
-        self, targets: list[dict], cfg: dict, capture_label: str
-    ) -> None:
-        with self._stationary_capture_lock:
-            if self._stationary_capture_running:
-                messagebox.showinfo("Stationary capture", "A stationary capture run is already active.")
-                return
-            self._stationary_capture_running = True
-        if self._spotrec_running or self._spotrec_proc is not None:
-            with self._stationary_capture_lock:
-                self._stationary_capture_running = False
-            messagebox.showerror("Stationary capture", "Stop Spot examine recording before capture.")
-            return
-        if self._live_running:
-            self._stop_live_feed()
-
-        self._set_stationary_capture_busy(True)
-        total = len(targets)
-        self._stationary_capture_status_var.set(
-            f"Starting stationary capture ({capture_label}) for {total} rod(s)..."
-        )
-        sound_meta = self._sound_metadata()
-
-        def _worker():
-            n_ok = 0
-            n_fail = 0
-            try:
-                out_dir = self._stationary_dataset_root_dir()
-                for i, cand in enumerate(targets, start=1):
-                    center = cand.get("center")
-                    if (
-                        center is None
-                        or not isinstance(center, (tuple, list))
-                        or len(center) < 2
-                    ):
-                        n_fail += 1
-                        continue
-                    cx = float(center[0])
-                    cy = float(center[1])
-                    off_x, off_y = self._spotrec_center_offset
-                    cx_cap = float(cx) + float(off_x)
-                    cy_cap = float(cy) + float(off_y)
-                    key = self._spot_center_key((cx_cap, cy_cap))
-                    token = f"{time.strftime('%Y%m%d-%H%M%S')}_{time.time_ns()}"
-                    rod_id = f"rod_x{key[0]}_y{key[1]}_{token}" + ("_" + sound_meta["conditions_at_start"]["filename_label"] if sound_meta.get("conditions_at_start", {}).get("filename_label") else "")
-                    rod_dir = out_dir / rod_id
-                    rod_dir.mkdir(parents=True, exist_ok=True)
-
-                    self._ui_call(
-                        self._stationary_capture_status_var.set,
-                        f"Capturing rod {i}/{total}: {rod_id}",
-                    )
-                    mode_max_path = rod_dir / "capture_maxfps_15x15.npy"
-                    try:
-                        mode_max = self._capture_stationary_mode(
-                            center=(float(cx_cap), float(cy_cap)),
-                            out_path=mode_max_path,
-                            roi_raw=int(cfg["roi_max"]),
-                            n_frames=int(cfg["nmax"]),
-                            exp_ms=float(cfg["exp_max"]),
-                            gain_analog=float(cfg["gain_analog"]),
-                            gain_digital=float(cfg["gain_digital"]),
-                            # Request high fps; camera/controller should clamp to max achievable.
-                            requested_fps=float(cfg["max_fps_est"]),
-                            mode_name="maxfps_15x15",
-                            requested_duration_s=float(cfg["dur_max"]),
-                            subtract_background=bool(cfg.get("subtract_background", False)),
-                            sound_meta=sound_meta,
-                        )
-                        theta_est = dict(mode_max.get("theta_estimate", {}) or {})
-                        theta_active_deg = theta_est.get("theta_active_deg")
-                        theta_active_label = theta_est.get("theta_active_label")
-                        theta_water_deg = theta_est.get("theta_water_deg")
-                        theta_glycerol50_deg = theta_est.get("theta_glycerol50_deg")
-                        rod_meta = {
-                            "rod_id": rod_id,
-                            "created_local": time.strftime("%Y-%m-%d %H:%M:%S"),
-                            "source_path": str(self.video_path) if self.video_path else None,
-                            "capture_type": "stationary_rod_single_mode",
-                            "sound": sound_meta,
-                            "center_px": {"x": float(cx), "y": float(cy)},
-                            "capture_center_px": {
-                                "x": float(cx_cap),
-                                "y": float(cy_cap),
-                                "spotrec_offset_x": float(off_x),
-                                "spotrec_offset_y": float(off_y),
-                            },
-                            "candidate_metrics": {
-                                "brightness": float(cand.get("brightness", 0.0)),
-                                "r_mean": float(cand.get("r_mean", 0.0)),
-                                "r_std": float(cand.get("r_std", 0.0)),
-                                "xy_p14_p86_spread_max": float(cand.get("motion", 0.0)),
-                                "xy_p14_p86_spread_x": float(cand.get("xy_p14_p86_spread_x", 0.0)),
-                                "xy_p14_p86_spread_y": float(cand.get("xy_p14_p86_spread_y", 0.0)),
-                                "motion_metric": "max(p86-p14 for X,Y)",
-                                "n_frames": int(cand.get("n_frames", 0)),
-                            },
-                            "modes": {
-                                "capture_maxfps_15x15_meta": "capture_maxfps_15x15_meta.json",
-                                "capture_maxfps_15x15_summary": {
-                                    "actual_fps": mode_max.get("actual", {}).get("fps"),
-                                    "frames": mode_max.get("actual", {}).get("frames"),
-                                    "duration_s": mode_max.get("actual", {}).get("duration_s"),
-                                    "fov_raw_px": mode_max.get("requested", {}).get("fov_raw_px"),
-                                    "background_subtract_requested": mode_max.get("requested", {}).get("background_subtract_requested"),
-                                    "background_subtracted": mode_max.get("actual", {}).get("background_subtracted"),
-                                    "background_profile_path": mode_max.get("actual", {}).get("background_profile_path"),
-                                    "r_mean": mode_max.get("xy_metrics", {}).get("r_mean"),
-                                    "range_x": mode_max.get("xy_metrics", {}).get("range_x"),
-                                    "range_y": mode_max.get("xy_metrics", {}).get("range_y"),
-                                },
-                            },
-                            "theta_active_medium": theta_active_label,
-                            "theta_active_deg": theta_active_deg,
-                            "theta_water_deg": theta_water_deg,
-                            "theta_glycerol50_deg": theta_glycerol50_deg,
-                            "theta_optical_models": theta_est.get("theta_optical_models"),
-                        }
-                        self._write_json_atomic(rod_dir / "meta.json", rod_meta)
-                        n_ok += 1
-                        self._ui_call(
-                            self._stationary_capture_status_var.set,
-                            f"Captured rod {i}/{total}: theta({theta_active_label})={theta_active_deg}",
-                        )
-                    except Exception as e:
-                        n_fail += 1
-                        err_meta = {
-                            "rod_id": rod_id,
-                            "center_px": {"x": float(cx), "y": float(cy)},
-                            "error": str(e),
-                            "created_local": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        }
-                        try:
-                            self._write_json_atomic(rod_dir / "error.json", err_meta)
-                        except Exception:
-                            pass
-                        self._ui_call(
-                            self._stationary_capture_status_var.set,
-                            f"Capture failed for rod {i}/{total}: {e}",
-                        )
-            finally:
-                msg = f"Stationary capture finished: {n_ok} saved, {n_fail} failed."
-                self._ui_call(self._stationary_capture_status_var.set, msg)
-                self._ui_call(self.bottom_var.set, msg)
-                self._ui_call(self._set_stationary_capture_busy, False)
-                with self._stationary_capture_lock:
-                    self._stationary_capture_running = False
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-
-
-
-
-
-
-
-
-
-
 
 
     def _reset_live_tracking(self, keep_shift: bool = False) -> None:
@@ -4227,6 +3133,9 @@ class BasicVideoPlayer:
             return
 
     def _get_selected_spot_center(self, tracked: bool = True) -> Optional[tuple[float, float]]:
+        if self._moving_result is not None and self._selected_center_override is None:
+            # Historical moving-field positions are not current camera targets.
+            return None
         if self._selected_center_override is not None:
             cx, cy = self._selected_center_override
         else:
@@ -4254,6 +3163,13 @@ class BasicVideoPlayer:
 
     def _live_on_error(self, message: object) -> None:
         self._live_camera_error = str(message)
+
+    def _live_report_failure(self, message: object) -> None:
+        status = f"Live feed unavailable: {message}"
+        self._stop_live_feed()
+        self._live_status_var.set(status)
+        # Keep the original camera error visible when troubleshooting from a terminal.
+        print(status, file=sys.stderr)
 
     def _live_on_frame(self, arr_obj: object) -> None:
         if not self._live_running:
@@ -4292,6 +3208,9 @@ class BasicVideoPlayer:
             self._live_capture_btn.configure(state=(tk.DISABLED if busy else tk.NORMAL))
         if self._live_background_capture_btn is not None:
             self._live_background_capture_btn.configure(state=(tk.DISABLED if busy else tk.NORMAL))
+        for button in (self._live_start_btn, self._live_intensity_start_btn, self._live_background_select_btn):
+            if button is not None:
+                button.configure(state=(tk.DISABLED if busy else tk.NORMAL))
 
     def _live_capture_parse_config(self) -> Optional[dict]:
         exp_ms = self._parse_float(self._live_capture_exp_ms_var.get())
@@ -4302,22 +3221,22 @@ class BasicVideoPlayer:
         roi_f = self._parse_float(self._live_capture_roi_var.get())
 
         if exp_ms is None or exp_ms <= 0.0:
-            messagebox.showerror("Live capture", "Magnifier capture exposure must be > 0 ms.")
+            messagebox.showerror("ROI analyser", "ROI analyser exposure must be > 0 ms.")
             return None
         if fps_req is None or fps_req <= 0.0:
-            messagebox.showerror("Live capture", "Magnifier capture FPS request must be > 0.")
+            messagebox.showerror("ROI analyser", "ROI analyser FPS request must be > 0.")
             return None
         if gain_analog is None or gain_analog < 0.0:
-            messagebox.showerror("Live capture", "Magnifier capture analog gain must be >= 0.")
+            messagebox.showerror("ROI analyser", "ROI analyser analog gain must be >= 0.")
             return None
         if gain_digital is None or gain_digital < 0.0:
-            messagebox.showerror("Live capture", "Magnifier capture digital gain must be >= 0.")
+            messagebox.showerror("ROI analyser", "ROI analyser digital gain must be >= 0.")
             return None
         if frames_f is None or frames_f < 1.0:
-            messagebox.showerror("Live capture", "Magnifier capture frames must be >= 1.")
+            messagebox.showerror("ROI analyser", "ROI analyser frames must be >= 1.")
             return None
         if roi_f is None or roi_f < 1.0:
-            messagebox.showerror("Live capture", "Magnifier capture ROI must be >= 1.")
+            messagebox.showerror("ROI analyser", "ROI analyser ROI must be >= 1.")
             return None
 
         n_frames = max(1, int(round(float(frames_f))))
@@ -4398,19 +3317,31 @@ class BasicVideoPlayer:
         self._live_xy_center_last = (cx, cy)
 
         try:
-            xv, yv, _ = self._xy_phi_from_frame(
-                gray=np.asarray(frame),
-                roi_meta=None,
-                win_raw=self._normalised_roi_size(self._live_capture_roi_var.get()),
-                center=(cx, cy),
-            )
+            x0, y0, x1, y1 = self._live_roi_bounds(frame.shape, (cx, cy))
+            channels = roi_channel_means(frame[y0:y1, x0:x1], x0 % 2, y0 % 2)
+            i0, i90, i45, i135 = [float(np.mean(c, dtype=np.float64)) if c.size else np.nan for c in channels]
+            xv = (i0 - i90) / (i0 + i90) if i0 + i90 > 0 else np.nan
+            yv = (i45 - i135) / (i45 + i135) if i45 + i135 > 0 else np.nan
         except Exception:
             return
+        if not np.isfinite([xv, yv]).all():
+            return
+        self._live_xy_mode_var.set("Live XY · selected ROI · preview frames")
         self._live_xy_series.append((float(xv), float(yv)))
         maxlen = max(20, int(self._live_xy_series_maxlen))
         if len(self._live_xy_series) > maxlen:
             self._live_xy_series = self._live_xy_series[-maxlen:]
         self._live_show_xy_series(self._live_xy_series)
+
+    def _live_roi_bounds(self, shape, center) -> tuple[int, int, int, int]:
+        size = self._normalised_roi_size(self._live_capture_roi_var.get())
+        roi = self._roi_from_target_center(center, size)
+        h, w = shape[:2]
+        x = max(0, min(roi["x"], w - size))
+        y = max(0, min(roi["y"], h - size))
+        x -= x % 2
+        y -= y % 2
+        return x, y, min(x + size, w), min(y + size, h)
 
     def _live_intensity_current_center_and_roi(self) -> Optional[tuple[tuple[float, float], int]]:
         frame = self._live_last_frame
@@ -4427,16 +3358,19 @@ class BasicVideoPlayer:
         cx = max(0.0, min(float(src_w - 1), cx))
         cy = max(0.0, min(float(src_h - 1), cy))
         roi_f = self._parse_float(self._live_capture_roi_var.get())
-        roi_raw = max(2, int(round(float(roi_f if roi_f is not None else self.LIVE_STATIONARY_CAPTURE_ROI_RAW))))
+        roi_raw = max(2, int(round(float(roi_f if roi_f is not None else self.ROI_SIZE_DEFAULT))))
         if (roi_raw % 2) != 0:
             roi_raw -= 1
         return (float(cx), float(cy)), int(roi_raw)
 
     def _start_live_intensity_analysis(self) -> None:
+        if self._live_capture_running or self._fetch_busy:
+            messagebox.showinfo("ROI analyser", "Finish the current capture before starting the analyser.")
+            return
         if self._live_intensity_running:
             return
         if self._spotrec_running or self._spotrec_proc is not None:
-            messagebox.showerror("Live intensity", "Stop Spot examine recording before live intensity analysis.")
+            messagebox.showerror("Live intensity", "Stop the spot recording before live intensity analysis.")
             return
         cfg = self._live_capture_parse_config()
         if cfg is None:
@@ -4471,6 +3405,7 @@ class BasicVideoPlayer:
         self._live_intensity_started_at = time.perf_counter()
         self._live_intensity_last_received_at = None
         self._live_intensity_timing_snapshot = None
+        self._live_analyser_timing_var.set("Actual FPS: waiting for camera readback")
         self._live_intensity_gains_snapshot = None
         self._live_intensity_roi_snapshot = None
         self._live_intensity_frame_shape = None
@@ -4499,6 +3434,7 @@ class BasicVideoPlayer:
                 rf = d.get("resulting_fps") or d.get("fps")
                 if rf is not None and float(rf) > 0.0:
                     self._live_intensity_fps = float(rf)
+                    self._live_analyser_timing_var.set(f"Actual FPS: {float(rf):.1f}")
                 self._mark_intensity_diagnostic("Timing readback")
             except Exception:
                 return
@@ -4581,10 +3517,18 @@ class BasicVideoPlayer:
         self._set_live_zoom_center(center, reset_xy=True)
         self._live_mag_enabled_var.set(True)
         self._live_intensity_running = True
+        self._live_xy_mode_var.set("XY · high-speed ROI analyser · last 10 s")
+        self._live_show_xy_series([])
+        self._live_status_var.set("Full view paused · ROI analyser running")
+        self._live_analyser_source_var.set(
+            f"ROI {roi_raw} × {roi_raw} at ({center[0]:.0f}, {center[1]:.0f}). "
+            "All plots use this ROI; full view is paused.")
         if self._live_intensity_start_btn is not None:
             self._live_intensity_start_btn.state(["disabled"])
         if self._live_intensity_stop_btn is not None:
             self._live_intensity_stop_btn.state(["!disabled"])
+        if self._live_analyser_apply_btn is not None:
+            self._live_analyser_apply_btn.state(["!disabled"])
         if self._live_start_btn is not None:
             self._live_start_btn.state(["disabled"])
         self._live_intensity_status_var.set(
@@ -4600,7 +3544,7 @@ class BasicVideoPlayer:
             return
         if self._spotrec_running or self._spotrec_proc is not None:
             return
-        if self._live_capture_running or self._stationary_capture_running or self._fetch_busy:
+        if self._live_capture_running or self._fetch_busy:
             return
         self._live_mag_enabled_var.set(True)
         self._start_live_feed(preserve_zoom=True)
@@ -4658,9 +3602,15 @@ class BasicVideoPlayer:
             self._live_intensity_start_btn.state(["!disabled"])
         if self._live_intensity_stop_btn is not None:
             self._live_intensity_stop_btn.state(["disabled"])
+        if self._live_analyser_apply_btn is not None:
+            self._live_analyser_apply_btn.state(["disabled"])
         if self._live_start_btn is not None and not self._live_running:
             self._live_start_btn.state(["!disabled"])
-        self._live_intensity_status_var.set("Intensity analyser stopped.")
+        self._live_intensity_status_var.set("Analyser stopped.")
+        if self._live_intensity_buffer:
+            self._live_analyser_source_var.set("Stopped · showing the previous ROI acquisition.")
+        else:
+            self._live_analyser_source_var.set("Select a region in the full view, then start.")
         self._live_intensity_timing_cb = None
         self._live_intensity_roi_cb = None
         self._live_intensity_gains_cb = None
@@ -5195,7 +4145,7 @@ class BasicVideoPlayer:
                 self._live_intensity_preview_interval_s
             ):
                 self._live_intensity_last_preview_ts = now
-                preview = (square >> 4).astype(np.uint8)
+                preview = preview_u8(square)
                 try:
                     self._live_intensity_preview_queue.put_nowait(preview)
                 except queue.Full:
@@ -5229,8 +4179,27 @@ class BasicVideoPlayer:
             self._live_zoom_label.configure(image=photo)
             self._live_zoom_label.image = photo
             self._live_mag_max_var.set(f"Magnifier max pixel: {float(np.max(arr)):.0f}")
+            self._update_live_histogram(arr, "Analysed ROI")
         except Exception:
             pass
+
+    def _update_live_histogram(self, pixels: np.ndarray, scope: str) -> None:
+        # Store pre-stretch preview values; only draw the optional histogram when open.
+        self._live_hist_pixels = pixels
+        self._live_hist_scope_var.set(scope)
+        now = time.perf_counter()
+        if (self._live_hist_visible_var.get()
+                and now - self._live_hist_last_update_ts >= self._live_hist_update_interval_s):
+            self._refresh_live_histogram()
+
+    def _refresh_live_histogram(self) -> None:
+        if self._live_hist_pixels is None:
+            return
+        photo = self._render_live_hist_image(self._live_hist_pixels)
+        if photo is not None:
+            self._live_hist_label.configure(image=photo)
+            self._live_hist_ref = photo
+            self._live_hist_last_update_ts = time.perf_counter()
 
     def _live_intensity_tick(self) -> None:
         if not self._live_intensity_running:
@@ -5253,6 +4222,9 @@ class BasicVideoPlayer:
         now = time.perf_counter()
         if (now - float(self._live_intensity_last_plot_ts)) >= float(self._live_intensity_plot_interval_s):
             self._live_intensity_last_plot_ts = now
+            with self._live_intensity_lock:
+                xy = [(p[2], p[3]) for p in self._live_intensity_buffer if np.isfinite(p[2:4]).all()]
+            self._live_show_xy_series(xy)
             self._update_intensity_tuning()
             self._live_render_intensity_plot(force=False)
         self._live_intensity_after_id = self.root.after(5, self._live_intensity_tick)
@@ -5263,6 +4235,20 @@ class BasicVideoPlayer:
         try:
             with self._live_intensity_lock:
                 data = list(self._live_intensity_buffer)
+            if not data:
+                self._live_intensity_plot_label.configure(
+                    image="", text="Start the analyser to plot the selected ROI.")
+                self._live_intensity_plot_ref = None
+                return
+            self._live_intensity_plot_label.configure(text="")
+            if self._live_trace_mode_var.get() == "XY scatter":
+                xy = np.asarray([p[2:4] for p in data if len(p) >= 4], dtype=np.float64).reshape(-1, 2)
+                xy = xy[np.isfinite(xy).all(axis=1)]
+                photo = ImageTk.PhotoImage(self._make_xy_scatter_image(xy))
+                self._live_intensity_plot_label.configure(image=photo)
+                self._live_intensity_plot_ref = photo
+                self._live_intensity_status_var.set(f"{len(xy)} valid XY samples · last 10 s")
+                return
             if data and self._live_trace_mode_var.get() == "X + Y anisotropy":
                 self._render_live_xy_traces(data)
                 return
@@ -5372,182 +4358,6 @@ class BasicVideoPlayer:
         self._live_intensity_plot_label.configure(image=self._live_intensity_plot_ref)
         self._live_intensity_status_var.set(f"{len(data)} native samples · "+' · '.join(summaries))
 
-    def _live_capture_stationary_from_magnifier(self) -> None:
-        if self._spotrec_running or self._spotrec_proc is not None:
-            messagebox.showerror("Live capture", "Stop Spot examine recording before capture.")
-            return
-        cfg = self._live_capture_parse_config()
-        if cfg is None:
-            return
-        with self._live_capture_lock:
-            if self._live_capture_running:
-                messagebox.showinfo("Live capture", "A live stationary capture is already running.")
-                return
-            self._live_capture_running = True
-
-        frame = self._live_last_frame
-        if frame is None or getattr(frame, "ndim", 0) != 2:
-            with self._live_capture_lock:
-                self._live_capture_running = False
-            messagebox.showerror("Live capture", "No live frame available for capture.")
-            return
-
-        src_h, src_w = frame.shape
-        if self._live_zoom_center is not None:
-            cx = float(self._live_zoom_center[0])
-            cy = float(self._live_zoom_center[1])
-        else:
-            cx = float(src_w) / 2.0
-            cy = float(src_h) / 2.0
-        cx = max(0.0, min(float(src_w - 1), cx))
-        cy = max(0.0, min(float(src_h - 1), cy))
-        center = (float(cx), float(cy))
-        capture_exp_ms = float(cfg["exp_ms"])
-        capture_gain_analog = float(cfg["gain_analog"])
-        capture_gain_digital = float(cfg["gain_digital"])
-        capture_fps_req = float(cfg["fps_req"])
-        capture_n_frames = int(cfg["n_frames"])
-        capture_duration_s = float(cfg["duration_s"])
-        capture_roi_raw = int(cfg["roi_raw"])
-        capture_subtract_background = bool(self._live_capture_background_subtract_var.get())
-
-
-        self._set_live_capture_busy(True)
-        self._live_capture_status_var.set(
-            "Stopping live feed and recording magnifier with explicit capture settings..."
-        )
-        self._stop_live_feed()
-        sound_meta = self._sound_metadata()
-
-        def _worker() -> None:
-            try:
-                out_dir = self._stationary_dataset_root_dir()
-                key = self._spot_center_key(center)
-                token = f"{time.strftime('%Y%m%d-%H%M%S')}_{time.time_ns()}"
-                rod_id = f"rod_x{key[0]}_y{key[1]}_{token}" + ("_" + sound_meta["conditions_at_start"]["filename_label"] if sound_meta.get("conditions_at_start", {}).get("filename_label") else "")
-                rod_dir = out_dir / rod_id
-                rod_dir.mkdir(parents=True, exist_ok=True)
-                mode_path = rod_dir / "capture_maxfps_15x15.npy"
-
-                mode_max = self._capture_stationary_mode(
-                    center=center,
-                    out_path=mode_path,
-                    roi_raw=int(capture_roi_raw),
-                    n_frames=int(capture_n_frames),
-                    exp_ms=float(capture_exp_ms),
-                    gain_analog=float(capture_gain_analog),
-                    gain_digital=float(capture_gain_digital),
-                    requested_fps=float(capture_fps_req),
-                    mode_name="maxfps_15x15",
-                    requested_duration_s=float(capture_duration_s),
-                    subtract_background=bool(capture_subtract_background),
-                    sound_meta=sound_meta,
-                )
-                xy_series_cap = [
-                    (float(v[0]), float(v[1]))
-                    for v in (mode_max.get("xy_series") or [])
-                    if isinstance(v, (list, tuple)) and len(v) >= 2
-                ]
-                frac_255_cap = mode_max.get("actual", {}).get("fraction_saturated")
-                if frac_255_cap is None:
-                    frac_255_cap = mode_max.get("actual", {}).get("fraction_255")
-                p98_cap = mode_max.get("actual", {}).get("intensity_p98")
-                max_px_cap = mode_max.get("actual", {}).get("max_pixel_value")
-                max_saved_cap = mode_max.get("actual", {}).get("max_saved_value")
-                max_raw_cap = mode_max.get("actual", {}).get("max_raw_value")
-                valid_frac_cap = mode_max.get("actual", {}).get("valid_pixel_fraction_mean")
-                timing_cap = mode_max.get("actual", {}).get("timing_snapshot")
-                gains_cap = mode_max.get("actual", {}).get("gains_snapshot")
-                r_mean_cap = mode_max.get("xy_metrics", {}).get("r_mean")
-                frac_255_cap = float(frac_255_cap) if frac_255_cap is not None else None
-                p98_cap = float(p98_cap) if p98_cap is not None else None
-                max_px_cap = float(max_px_cap) if max_px_cap is not None else None
-                max_saved_cap = float(max_saved_cap) if max_saved_cap is not None else None
-                max_raw_cap = float(max_raw_cap) if max_raw_cap is not None else None
-                valid_frac_cap = float(valid_frac_cap) if valid_frac_cap is not None else None
-                r_mean_cap = float(r_mean_cap) if r_mean_cap is not None else None
-                if max_px_cap is not None:
-                    print(
-                        f"[live magnifier capture] rod={rod_id} max_pixel_value={max_px_cap:.0f}",
-                        flush=True,
-                    )
-                print(
-                    "[live magnifier capture] "
-                    f"requested exp_ms={capture_exp_ms:.4f} fps={capture_fps_req:.3f} "
-                    f"gain_analog={capture_gain_analog:.3f} gain_digital={capture_gain_digital:.3f} "
-                    f"frames={capture_n_frames} roi_raw={capture_roi_raw} "
-                    f"| timing_snapshot={timing_cap} gains_snapshot={gains_cap} "
-                    f"| max_saved_value={max_saved_cap} max_raw_value={max_raw_cap}"
-                    f" valid_pixel_fraction_mean={valid_frac_cap}",
-                    flush=True,
-                )
-
-                theta_est = dict(mode_max.get("theta_estimate", {}) or {})
-                theta_active_deg = theta_est.get("theta_active_deg")
-                theta_active_label = theta_est.get("theta_active_label")
-                theta_water_deg = theta_est.get("theta_water_deg")
-                theta_glycerol50_deg = theta_est.get("theta_glycerol50_deg")
-                rod_meta = {
-                    "rod_id": rod_id,
-                    "created_local": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "capture_type": "stationary_rod_live_single_mode",
-                    "sound": sound_meta,
-                    "center_px": {"x": float(center[0]), "y": float(center[1])},
-                    "candidate_metrics": None,
-                    "modes": {
-                        "capture_maxfps_15x15_meta": "capture_maxfps_15x15_meta.json",
-                        "capture_maxfps_15x15_summary": {
-                            "actual_fps": mode_max.get("actual", {}).get("fps"),
-                            "frames": mode_max.get("actual", {}).get("frames"),
-                            "duration_s": mode_max.get("actual", {}).get("duration_s"),
-                            "fov_raw_px": mode_max.get("requested", {}).get("fov_raw_px"),
-                            "background_subtract_requested": bool(capture_subtract_background),
-                            "r_mean": mode_max.get("xy_metrics", {}).get("r_mean"),
-                            "range_x": mode_max.get("xy_metrics", {}).get("range_x"),
-                            "range_y": mode_max.get("xy_metrics", {}).get("range_y"),
-                        },
-                    },
-                    "theta_active_medium": theta_active_label,
-                    "theta_active_deg": theta_active_deg,
-                    "theta_water_deg": theta_water_deg,
-                    "theta_glycerol50_deg": theta_glycerol50_deg,
-                    "theta_optical_models": theta_est.get("theta_optical_models"),
-                }
-                self._write_json_atomic(rod_dir / "meta.json", rod_meta)
-                self._ui_call(
-                    self._live_set_captured_xy_freeze,
-                    xy_series_cap,
-                    center,
-                )
-                status_lines = [f"Saved to stationary: {rod_id}"]
-                if capture_subtract_background:
-                    status_lines.append("background subtraction: on")
-                if p98_cap is not None:
-                    status_lines.append(f"intensity_p98={p98_cap:.2f}")
-                if frac_255_cap is not None:
-                    status_lines.append(f"clipped pixel fraction={frac_255_cap:.6f}")
-                if r_mean_cap is not None:
-                    status_lines.append(f"mean r={r_mean_cap:.3f}")
-                if valid_frac_cap is not None:
-                    status_lines.append(f"valid frac={valid_frac_cap:.3f}")
-                if max_saved_cap is not None:
-                    status_lines.append(f"max={max_saved_cap:.0f}")
-                status_txt = "\n".join(status_lines)
-                self._ui_call(
-                    self._live_capture_status_var.set,
-                    status_txt,
-                )
-                self._ui_call(self.bottom_var.set, status_txt)
-            except Exception as e:
-                self._ui_call(self._live_capture_status_var.set, f"Live capture failed: {e}")
-                self._ui_call(messagebox.showerror, "Live capture", str(e))
-            finally:
-                self._ui_call(self._start_live_feed)
-                self._ui_call(self._set_live_capture_busy, False)
-                with self._live_capture_lock:
-                    self._live_capture_running = False
-
-        threading.Thread(target=_worker, daemon=True).start()
 
     def _set_live_zoom_center(
         self, center: Optional[tuple[float, float]], reset_xy: bool = False
@@ -5591,6 +4401,8 @@ class BasicVideoPlayer:
             self._live_zoom_center_var.set("Centre pixel: -")
 
     def _start_live_feed(self, *, preserve_zoom: bool = False) -> None:
+        if self._live_capture_running or self._fetch_busy or self._spotrec_running or self._spotrec_proc is not None:
+            return
         if self._live_running or self._live_intensity_running:
             return
         try:
@@ -5613,9 +4425,8 @@ class BasicVideoPlayer:
             self._sync_live_zoom_center_to_selected_spot(reset_xy=True)
         self._live_app = QApplication.instance() or QApplication([])
         self._live_queue = queue.Queue(maxsize=2)
-        self._live_controller = Controller()
         self._live_camera_error = None
-        self._live_controller.cam.error.connect(self._live_on_error)
+        self._live_connections = []
         try:
             self.root.update_idletasks()
         except Exception:
@@ -5629,6 +4440,10 @@ class BasicVideoPlayer:
             except Exception:
                 pass
         try:
+            self._live_controller = Controller()
+            error_signal, error_callback = self._live_controller.cam.error, self._live_on_error
+            error_signal.connect(error_callback)
+            self._live_connections.append((error_signal, error_callback))
             self._live_controller.open()
             if self._live_camera_error:
                 raise RuntimeError(self._live_camera_error)
@@ -5636,10 +4451,13 @@ class BasicVideoPlayer:
             self._live_controller.set_timing(10.0, float(exp_ms))
             self._live_controller.set_gains(float(gain), None)
             self._live_controller.start()
-            self._live_controller.cam.frame.connect(self._live_on_frame)
+            if self._live_camera_error:
+                raise RuntimeError(self._live_camera_error)
+            frame_signal, frame_callback = self._live_controller.cam.frame, self._live_on_frame
+            frame_signal.connect(frame_callback)
+            self._live_connections.append((frame_signal, frame_callback))
         except Exception as e:
-            self._stop_live_feed()
-            self._live_status_var.set(f"Live feed unavailable: {e}")
+            self._live_report_failure(e)
             return
 
         self._live_running = True
@@ -5667,14 +4485,14 @@ class BasicVideoPlayer:
                 pass
             self._live_after_id = None
         if self._live_controller is not None:
-            try:
-                self._live_controller.cam.error.disconnect(self._live_on_error)
-            except Exception:
-                pass
-            try:
-                self._live_controller.cam.frame.disconnect(self._live_on_frame)
-            except Exception:
-                pass
+            # A failed open/start may never have connected the frame signal.
+            # PySide warns (rather than raises) when disconnecting an absent slot.
+            connections, self._live_connections = self._live_connections, []
+            for signal, callback in reversed(connections):
+                try:
+                    signal.disconnect(callback)
+                except Exception:
+                    pass
             try:
                 self._live_controller.stop()
             except Exception:
@@ -5694,6 +4512,7 @@ class BasicVideoPlayer:
             self._live_hist_label.configure(image=self._live_hist_blank_ref)
             self._live_hist_ref = self._live_hist_blank_ref
         self._live_hist_last_update_ts = 0.0
+        self._live_hist_pixels = None
         self._live_mag_max_var.set("Magnifier max pixel: -")
         self._live_hist_mean_var.set("Image-wide mean: -")
 
@@ -5710,9 +4529,7 @@ class BasicVideoPlayer:
             return
 
         if self._live_camera_error:
-            error = self._live_camera_error
-            self._stop_live_feed()
-            self._live_status_var.set(f"Live feed unavailable: {error}")
+            self._live_report_failure(self._live_camera_error)
             return
 
         frame = None
@@ -5727,6 +4544,9 @@ class BasicVideoPlayer:
             try:
                 if bool(getattr(self, "_live_background_subtract_enabled", False)):
                     frame = self._subtract_background_frame(frame, roi=None, base_dir=Path.cwd())
+                # Compute XY before reducing camera precision or stretching the display.
+                if self._live_zoom_center is not None:
+                    self._live_update_xy_preview(frame, self._live_zoom_center)
                 frame = preview_u8(frame)
                 self._live_last_frame = frame
                 self._update_live_tracking(frame)
@@ -5772,6 +4592,10 @@ class BasicVideoPlayer:
                                 outline=(0, 255, 0),
                                 width=3,
                             )
+                            bx0, by0, bx1, by1 = self._live_roi_bounds(frame.shape, self._live_zoom_center)
+                            draw.rectangle([off_x + bx0 * scale, off_y + by0 * scale,
+                                            off_x + bx1 * scale, off_y + by1 * scale],
+                                           outline=(0, 220, 255), width=2)
                         except Exception:
                             pass
                     if mag_on:
@@ -5780,6 +4604,10 @@ class BasicVideoPlayer:
                         zoom = max(1.0, zoom)
                         out_sz = int(self._live_zoom_output_px)
                         win = max(8, int(round(float(out_sz) / float(zoom))))
+                        try:
+                            win = max(win, self._normalised_roi_size(self._live_capture_roi_var.get()) + 8)
+                        except (ValueError, OverflowError):
+                            pass
                         win = min(win, int(src_w), int(src_h))
                         win = max(1, int(win))
                         cx, cy = None, None
@@ -5789,7 +4617,6 @@ class BasicVideoPlayer:
                             cx = src_w / 2.0
                             cy = src_h / 2.0
                         self._update_live_zoom_center_label((float(cx), float(cy)))
-                        self._live_update_xy_preview(frame=frame, center=(float(cx), float(cy)))
                         half = win // 2
                         x0 = int(round(cx)) - half
                         y0 = int(round(cy)) - half
@@ -5816,7 +4643,7 @@ class BasicVideoPlayer:
                             else:
                                 self._live_mag_max_var.set("Magnifier max pixel: -")
                             crop_display = frame_display[y0:y1, x0:x1]
-                            crop = Image.fromarray(crop_display)
+                            crop = Image.fromarray(crop_display).convert("RGB")
                             zoom_img = crop.resize((out_sz, out_sz), resample=zoom_resample)
                             try:
                                 marker_x = ((float(cx) - float(x0)) / max(1.0, float(win))) * float(out_sz)
@@ -5824,21 +4651,11 @@ class BasicVideoPlayer:
                                 zx = int(round(marker_x))
                                 zy = int(round(marker_y))
                                 draw_zoom = ImageDraw.Draw(zoom_img)
-                                roi_raw_f = self._parse_float(self._live_capture_roi_var.get())
-                                if roi_raw_f is not None and roi_raw_f > 0.0:
-                                    roi_raw = max(2, int(round(float(roi_raw_f))))
-                                    if (roi_raw % 2) != 0:
-                                        roi_raw -= 1
-                                    roi_half_px = 0.5 * float(roi_raw)
-                                    roi_left = ((float(cx) - roi_half_px) - float(x0)) / max(1.0, float(win))
-                                    roi_top = ((float(cy) - roi_half_px) - float(y0)) / max(1.0, float(win))
-                                    roi_right = ((float(cx) + roi_half_px) - float(x0)) / max(1.0, float(win))
-                                    roi_bottom = ((float(cy) + roi_half_px) - float(y0)) / max(1.0, float(win))
-                                    rx0 = int(round(roi_left * float(out_sz)))
-                                    ry0 = int(round(roi_top * float(out_sz)))
-                                    rx1 = int(round(roi_right * float(out_sz)))
-                                    ry1 = int(round(roi_bottom * float(out_sz)))
-                                    draw_zoom.rectangle([rx0, ry0, rx1, ry1], outline=(255, 0, 0), width=1)
+                                bx0, by0, bx1, by1 = self._live_roi_bounds(frame.shape, (cx, cy))
+                                roi_scale = float(out_sz) / win
+                                draw_zoom.rectangle([(bx0-x0)*roi_scale, (by0-y0)*roi_scale,
+                                                     (bx1-x0)*roi_scale, (by1-y0)*roi_scale],
+                                                    outline=(0, 220, 255), width=2)
                                 cross_r = 4
                                 draw_zoom.line(
                                     [(zx - cross_r, zy), (zx + cross_r, zy)],
@@ -5855,18 +4672,7 @@ class BasicVideoPlayer:
                             zoom_photo = ImageTk.PhotoImage(zoom_img)
                             self._live_zoom_label.configure(image=zoom_photo)
                             self._live_zoom_label.image = zoom_photo
-                            if self._live_hist_label is not None:
-                                now_ts = time.perf_counter()
-                                if (
-                                    self._live_hist_ref is None
-                                    or (now_ts - float(self._live_hist_last_update_ts))
-                                    >= float(self._live_hist_update_interval_s)
-                                ):
-                                    hist_photo = self._render_live_hist_image(crop_arr)
-                                    if hist_photo is not None:
-                                        self._live_hist_label.configure(image=hist_photo)
-                                        self._live_hist_ref = hist_photo
-                                        self._live_hist_last_update_ts = now_ts
+                            self._update_live_histogram(crop_arr, "Magnified image")
                     else:
                         if self._live_zoom_label is not None and self._live_zoom_blank_ref is not None:
                             self._live_zoom_label.configure(image=self._live_zoom_blank_ref)
@@ -5888,6 +4694,9 @@ class BasicVideoPlayer:
         self._live_after_id = self.root.after(50, self._live_tick)
 
     def _on_live_click(self, event) -> None:
+        if self._live_intensity_running:
+            self.bottom_var.set("Stop the analyser before selecting another region in the full view.")
+            return
         if self._live_last_frame is None:
             return
         try:
@@ -5922,11 +4731,7 @@ class BasicVideoPlayer:
             self._spotrec_update_preview()
             return
 
-        if self._selected_center_source == "stationary" and self._stationary_candidates:
-            n = len(self._stationary_candidates)
-            idx = max(0, min(int(self._stationary_idx), n - 1))
-            self._spotrec_spot_var.set(f"Stationary {idx + 1} / {n}")
-        elif self._spot_centers:
+        if self._spot_centers:
             n = len(self._spot_centers)
             idx = max(0, min(int(self._spot_idx), n - 1))
             self._spotrec_spot_var.set(f"Spot {idx + 1} / {n}")
@@ -5968,9 +4773,12 @@ class BasicVideoPlayer:
                 if p.exists():
                     mtime = p.stat().st_mtime
                     if self._spotrec_preview_mtime != mtime:
+                        status_path = p.with_suffix(".json")
+                        if status_path.exists():
+                            self._spotrec_update_readback(json.loads(status_path.read_text(encoding="utf-8")))
                         arr = np.load(p, allow_pickle=False)
                         if arr is not None and getattr(arr, "ndim", 0) >= 2:
-                            frame = _to_gray_u8(arr)
+                            frame = np.asarray(arr)
                             self._spotrec_preview_mtime = mtime
                             self._spotrec_preview_last_frame = frame
             except Exception:
@@ -6009,11 +4817,21 @@ class BasicVideoPlayer:
             if source.ndim != 2:
                 return
             if self._spotrec_running:
-                # Display the acquired camera ROI directly, without an artificial
-                # n-1 crop or a fixed 18-pixel canvas that misrepresents its size.
-                window = source
-                box = (0, 0, source.shape[1]-1, source.shape[0]-1)
+                # Hardware can widen a requested 14x14 ROI to e.g. 256x14.
+                # Enlarge the exact analysis window, not the entire strip.
+                meta = self._spotrec_roi_meta or {}
+                size = int(meta.get("win_raw", 14))
+                x0, y0, x1, y1 = self._frame_extraction_bounds(source.shape, meta, size)
+                window = source[y0:y1, x0:x1]
+                if window.size == 0:
+                    return
+                box = (0, 0, window.shape[1]-1, window.shape[0]-1)
+                self._spotrec_preview_origin = None
+                self._spotrec_preview_caption_var.set(
+                    f"Recorded analysis window · {window.shape[1]} × {window.shape[0]} px\n"
+                    "ROI locked during recording")
             else:
+                self._spotrec_preview_caption_var.set("Click preview to move the ROI centre\n(shared with Live view)")
                 size = self._normalised_roi_size(self._spotrec_size_var.get())
                 win = max(31, size + 16)
                 cx, cy = center
@@ -6029,7 +4847,7 @@ class BasicVideoPlayer:
             scale = display_size / max(window.shape)
             image = Image.fromarray(u8).convert("RGB")
             image = image.resize((max(1, round(window.shape[1]*scale)), max(1, round(window.shape[0]*scale))), Image.Resampling.NEAREST)
-            ImageDraw.Draw(image).rectangle(tuple(v*scale for v in box), outline="red", width=2)
+            ImageDraw.Draw(image).rectangle(tuple(v*scale for v in box), outline=(0, 220, 255), width=2)
             self._spotrec_preview_display_scale = scale
             photo = ImageTk.PhotoImage(image)
             self._spotrec_preview_label.configure(image=photo)
@@ -6055,12 +4873,38 @@ class BasicVideoPlayer:
         origin = getattr(self, "_spotrec_preview_origin", None)
         if scale <= 0 or origin is None:
             return
+        center = (float(round(origin[0] + event.x/scale)), float(round(origin[1] + event.y/scale)))
+        self._set_selected_center_override(center, source="manual live")
+        # Apply the same sensor bounds used by Live view, then share the centre.
         center = self._get_selected_spot_center(tracked=False)
-        self._spotrec_center_offset = (
-            int(round(origin[0] + event.x/scale - center[0])),
-            int(round(origin[1] + event.y/scale - center[1])),
-        )
-        self._spotrec_update_preview(gray_frame=self._live_last_frame if self._live_running else None)
+        self._set_selected_center_override(center, source="manual live")
+        self._spotrec_center_offset = (0, 0)
+        self._set_live_zoom_center(center, reset_xy=True)
+        self._update_spotrec_label()
+
+    def _spotrec_update_readback(self, data: dict) -> None:
+        """Consume recorder readbacks without replacing the user's FPS request."""
+        actual_fps = data.get("actual_fps")
+        if actual_fps is not None:
+            fps = float(actual_fps)
+            if np.isfinite(fps) and fps > 0:
+                self._spotrec_actual_fps = fps
+                self._spotrec_timing_var.set(f"Actual FPS (camera): {fps:.1f}")
+        roi = data.get("roi")
+        meta = self._spotrec_roi_meta
+        if isinstance(roi, dict) and isinstance(meta, dict):
+            for key, camera_key in (("x", "OffsetX"), ("y", "OffsetY"), ("w", "Width"), ("h", "Height")):
+                value = roi.get(camera_key, roi.get(key))
+                if value is not None:
+                    meta[key] = int(round(float(value)))
+            meta["phase_x"] = int(meta.get("x", 0)) % 2
+            meta["phase_y"] = int(meta.get("y", 0)) % 2
+            self._spotrec_roi_info_var.set(
+                f"Camera ROI: {meta.get('w', '?')} × {meta.get('h', '?')} px · "
+                f"Analysis window: {meta.get('win_raw', '?')} × {meta.get('win_raw', '?')} px")
+        count = data.get("count")
+        if count is not None and self._spotrec_running:
+            self._spotrec_status_var.set(f"Recording… frames={int(count):,}")
 
     def _spotrec_on_frame(self, arr_obj: object) -> None:
         if not self._spotrec_running:
@@ -6071,9 +4915,10 @@ class BasicVideoPlayer:
             return
         # No frame dropping: record every frame.
         self._spotrec_frames.append(frame16)
-        x, y, phi = self._spotrec_compute_xy_phi(frame16)
+        x, y, phi, intensity = self._spotrec_measure_frame(frame16)
         self._spotrec_xy_series.append((x, y))
         self._spotrec_phi_series.append(phi)
+        self._spotrec_intensity_series.append(intensity)
 
     def _spotrec_on_timing(self, payload: object) -> None:
         try:
@@ -6082,7 +4927,7 @@ class BasicVideoPlayer:
             if rf is None:
                 rf = d.get("fps")
             if rf is not None:
-                self._spotrec_actual_fps = float(rf)
+                self._spotrec_update_readback({"actual_fps": rf})
         except Exception:
             return
 
@@ -6090,6 +4935,22 @@ class BasicVideoPlayer:
         meta = getattr(self, "_spotrec_roi_meta", None)
         win_raw = (meta or {}).get("win_raw", self._normalised_roi_size(self._spotrec_size_var.get()))
         return self._xy_phi_from_frame(gray=np.asarray(gray), roi_meta=meta, win_raw=int(win_raw))
+
+    def _spotrec_measure_frame(self, gray):
+        meta = self._spotrec_roi_meta or {}
+        size = int(meta.get("win_raw", 14))
+        x0, y0, x1, y1 = self._frame_extraction_bounds(gray.shape, meta, size)
+        window = np.asarray(gray[y0:y1, x0:x1])
+        mean = float(np.mean(window, dtype=np.float64)) if window.size else np.nan
+        # Empty or completely dark channel pairs have no measurable anisotropy.
+        grids = roi_channel_means(window, x0 % 2, y0 % 2)
+        if any(not grid.size for grid in grids):
+            return np.nan, np.nan, np.nan, mean
+        i0, i90, i45, i135 = (np.mean(grid, dtype=np.float64) for grid in grids)
+        if not np.isfinite([i0, i90, i45, i135]).all() or min(i0+i90, i45+i135) <= 0:
+            return np.nan, np.nan, np.nan, mean
+        x, y, phi = self._spotrec_compute_xy_phi(gray)
+        return x, y, phi, mean
 
     def _spotrec_tick(self) -> None:
         if not self._spotrec_running:
@@ -6104,29 +4965,32 @@ class BasicVideoPlayer:
         self._spotrec_after_id = self.root.after(30, self._spotrec_tick)
 
     def _start_spotrec(self) -> None:
-        if self._spotrec_running:
+        if self._live_capture_running or self._fetch_busy:
+            messagebox.showinfo("Spot recording", "Finish the current capture before recording a spot.")
+            return
+        if self._spotrec_running or self._spotrec_proc is not None:
             return
         try:
             requested_roi = self._normalised_roi_size(self._spotrec_size_var.get())
         except (ValueError, OverflowError):
-            messagebox.showerror("Spot examine", "ROI must be 2–1024 sensor pixels; odd sizes round down.")
+            messagebox.showerror("Spot recording", "ROI must be 2–1024 sensor pixels; odd sizes round down.")
             return
         center = self._get_selected_spot_center(tracked=False)
         if center is None:
-            messagebox.showerror("Spot examine", "No spot selected.")
+            messagebox.showerror("Spot recording", "No spot selected.")
             return
         fps = self._parse_float(self._spotrec_fps_var.get())
         exp_ms = self._parse_float(self._spotrec_exp_ms_var.get())
         gain_analog = self._parse_float(self._spotrec_gain_analog_var.get())
         subtract_background = bool(self._spotrec_background_subtract_var.get())
         if fps is None or fps <= 0.0:
-            messagebox.showerror("Spot examine", "Frame rate must be > 0.")
+            messagebox.showerror("Spot recording", "Frame rate must be > 0.")
             return
         if exp_ms is None or exp_ms <= 0.0:
-            messagebox.showerror("Spot examine", "Exposure time must be > 0 ms.")
+            messagebox.showerror("Spot recording", "Exposure time must be > 0 ms.")
             return
         if gain_analog is None or gain_analog < 0.0:
-            messagebox.showerror("Spot examine", "Analogue gain must be >= 0.")
+            messagebox.showerror("Spot recording", "Analogue gain must be >= 0.")
             return
 
         cx, cy = center
@@ -6196,7 +5060,7 @@ class BasicVideoPlayer:
                 text=True,
             )
         except Exception as e:
-            messagebox.showerror("Spot examine", f"Could not start recording: {e}")
+            messagebox.showerror("Spot recording", f"Could not start recording: {e}")
             return
 
         self._spotrec_proc = proc
@@ -6231,11 +5095,13 @@ class BasicVideoPlayer:
         }
         self._spotrec_xy_series = []
         self._spotrec_phi_series = []
+        self._spotrec_intensity_series = []
+        self._spotrec_clear_plots("Recording… plots update after Stop recording.")
         self._spotrec_frames = []
         self._spotrec_actual_fps = None
+        self._spotrec_timing_var.set("Actual FPS (camera): waiting for readback…")
+        self._spotrec_roi_info_var.set("Camera ROI: waiting for readback…")
         self._spotrec_tmp_path = None
-        if self._spotrec_save_btn is not None:
-            self._spotrec_save_btn.state(["disabled"])
         if self._spotrec_discard_btn is not None:
             self._spotrec_discard_btn.state(["disabled"])
 
@@ -6248,11 +5114,12 @@ class BasicVideoPlayer:
         self._spotrec_progress_var.set("")
 
     def _stop_spotrec(self) -> None:
-        if not self._spotrec_running and self._spotrec_proc is None:
-            if self._spotrec_start_btn is not None:
-                self._spotrec_start_btn.state(["!disabled"])
-            if self._spotrec_stop_btn is not None:
-                self._spotrec_stop_btn.state(["disabled"])
+        if not self._spotrec_running:
+            if self._spotrec_proc is None:
+                if self._spotrec_start_btn is not None:
+                    self._spotrec_start_btn.state(["!disabled"])
+                if self._spotrec_stop_btn is not None:
+                    self._spotrec_stop_btn.state(["disabled"])
             return
 
         self._spotrec_running = False
@@ -6267,9 +5134,12 @@ class BasicVideoPlayer:
         self._spotrec_status_var.set("Stopping...")
 
         proc = self._spotrec_proc
-        self._spotrec_proc = None
+        stop_flag = self._spotrec_stop_flag
 
         def _clear_preview():
+            # Keep the process reference until communicate() has confirmed exit;
+            # it also prevents another acquisition opening the camera too early.
+            self._spotrec_proc = None
             p = self._spotrec_preview_path
             self._spotrec_preview_path = None
             self._spotrec_preview_mtime = None
@@ -6277,6 +5147,7 @@ class BasicVideoPlayer:
             if p:
                 try:
                     Path(p).unlink(missing_ok=True)
+                    Path(p).with_suffix(".json").unlink(missing_ok=True)
                 except Exception:
                     pass
 
@@ -6286,12 +5157,21 @@ class BasicVideoPlayer:
             try:
                 out, err = proc.communicate()
             except Exception as e:
-                self._ui_call(messagebox.showerror, "Spot examine", str(e))
+                self._ui_call(messagebox.showerror, "Spot recording", str(e))
                 _clear_preview()
                 return
+            finally:
+                # Do not remove the request while the recorder may still need
+                # to read it. Also handles children that failed before capture.
+                if stop_flag is not None and proc.poll() is not None:
+                    try:
+                        Path(stop_flag).unlink(missing_ok=True)
+                    except OSError as e:
+                        print(f"Could not remove stop flag {stop_flag}: {e}", file=sys.stderr)
+                    self._spotrec_stop_flag = None
             if proc.returncode != 0:
-                msg = (err or out or "Recording failed.").strip()
-                self._ui_call(messagebox.showerror, "Spot examine", msg)
+                msg = _capture_error_message(err or out or "Recording failed.")
+                self._ui_call(messagebox.showerror, "Spot recording", msg)
                 self._ui_call(self._spotrec_status_var.set, "Recording failed.")
                 self._ui_call(self._spotrec_progress_var.set, "")
                 self._ui_call(self._update_spotrec_label)
@@ -6302,7 +5182,7 @@ class BasicVideoPlayer:
 
             payload = (out or "").strip().splitlines()
             if not payload:
-                self._ui_call(messagebox.showerror, "Spot examine", "No output from recorder.")
+                self._ui_call(messagebox.showerror, "Spot recording", "No output from recorder.")
                 if self._spotrec_start_btn is not None:
                     self._ui_call(self._spotrec_start_btn.state, ["!disabled"])
                 _clear_preview()
@@ -6314,13 +5194,13 @@ class BasicVideoPlayer:
                 actual_fps = float(actual_fps) if actual_fps is not None else None
                 roi = data.get("roi")
             except Exception as e:
-                self._ui_call(messagebox.showerror, "Spot examine", f"Bad output: {e}")
+                self._ui_call(messagebox.showerror, "Spot recording", f"Bad output: {e}")
                 if self._spotrec_start_btn is not None:
                     self._ui_call(self._spotrec_start_btn.state, ["!disabled"])
                 _clear_preview()
                 return
             if not path.exists():
-                self._ui_call(messagebox.showerror, "Spot examine", "Recording file missing.")
+                self._ui_call(messagebox.showerror, "Spot recording", "Recording file missing.")
                 if self._spotrec_start_btn is not None:
                     self._ui_call(self._spotrec_start_btn.state, ["!disabled"])
                 _clear_preview()
@@ -6329,45 +5209,28 @@ class BasicVideoPlayer:
             try:
                 arr = np.load(path, mmap_mode="r", allow_pickle=False)
             except Exception as e:
-                self._ui_call(messagebox.showerror, "Spot examine", f"Could not load: {e}")
+                self._ui_call(messagebox.showerror, "Spot recording", f"Could not load: {e}")
                 if self._spotrec_start_btn is not None:
                     self._ui_call(self._spotrec_start_btn.state, ["!disabled"])
                 _clear_preview()
                 return
 
             def _apply_results():
-                self._spotrec_actual_fps = actual_fps
-                if self._spotrec_actual_fps and self._spotrec_actual_fps > 0.0:
-                    self._spotrec_fps_var.set(f"{float(self._spotrec_actual_fps):.3f}")
-                # Update ROI meta from actual camera readback.
-                if isinstance(roi, dict) and self._spotrec_roi_meta is not None:
-                    try:
-                        rx = roi.get("OffsetX", roi.get("x"))
-                        ry = roi.get("OffsetY", roi.get("y"))
-                        rw = roi.get("Width", roi.get("w"))
-                        rh = roi.get("Height", roi.get("h"))
-                        if rx is not None:
-                            self._spotrec_roi_meta["x"] = int(round(float(rx)))
-                        if ry is not None:
-                            self._spotrec_roi_meta["y"] = int(round(float(ry)))
-                        if rw is not None:
-                            self._spotrec_roi_meta["w"] = int(round(float(rw)))
-                        if rh is not None:
-                            self._spotrec_roi_meta["h"] = int(round(float(rh)))
-                        self._spotrec_roi_meta["phase_x"] = int(self._spotrec_roi_meta.get("x", 0)) % 2
-                        self._spotrec_roi_meta["phase_y"] = int(self._spotrec_roi_meta.get("y", 0)) % 2
-                    except Exception:
-                        pass
+                self._spotrec_update_readback({"actual_fps": actual_fps, "roi": roi})
+                if self._spotrec_actual_fps is None:
+                    self._spotrec_timing_var.set("Actual FPS unavailable · plot timing uses requested FPS")
                 arr_use = self._strip_phase_marker_frame(arr, roi_meta=self._spotrec_roi_meta)
                 xy_series = []
                 phi_series = []
+                intensity_series = []
                 total = int(arr_use.shape[0]) if getattr(arr_use, "ndim", 0) >= 3 else 0
                 step = max(1, total // 20) if total else 1
                 for i in range(total):
                     frame = arr_use[i]
-                    x, y, phi = self._spotrec_compute_xy_phi(frame)
+                    x, y, phi, intensity = self._spotrec_measure_frame(frame)
                     xy_series.append((x, y))
                     phi_series.append(phi)
+                    intensity_series.append(intensity)
                     if (i + 1) % step == 0 or (i + 1) == total:
                         self._spotrec_progress_var.set(f"Analyzing {i+1}/{total}")
                         self.root.update_idletasks()
@@ -6375,6 +5238,8 @@ class BasicVideoPlayer:
                 self._spotrec_status_var.set(f"Stopped. frames={total}")
                 self._spotrec_xy_series = xy_series
                 self._spotrec_phi_series = phi_series
+                self._spotrec_intensity_series = intensity_series
+                self._spotrec_background_applied = bool(data.get("background_subtracted", False))
                 self._spotrec_tmp_path = path
                 requested_meta = dict(getattr(self, "_spotrec_requested_meta", {}) or {})
                 bg_meta = self._background_metadata(
@@ -6406,14 +5271,15 @@ class BasicVideoPlayer:
                     background=bg_meta,
                     sound=dict(getattr(self, "_spotrec_sound_meta", {}) or {}),
                     extra={
-                        "xy_series_summary": self._stationary_series_full_metrics(xy_series),
+                        "xy_series_summary": recording_diagnostics.xy_summary(xy_series),
+                        "diagnostic_plot_model": self._theta_models_from_r(0.0),
+                        "diagnostic_plot_units": {"intensity": "mean saved ROI pixel; display = DN * 255/4095",
+                                                  "angles": "degrees", "time": "frame index / camera FPS readback"},
                         "fetch_frames_output": data,
                         "source_frame_stack": self.video_path,
                     },
                 )
                 _clear_preview()
-                if self._spotrec_save_btn is not None:
-                    self._spotrec_save_btn.state(["!disabled"])
                 if self._spotrec_discard_btn is not None:
                     self._spotrec_discard_btn.state(["!disabled"])
                 self._spotrec_refresh_plots()
@@ -6428,109 +5294,48 @@ class BasicVideoPlayer:
         t.start()
 
     def _spotrec_refresh_plots(self) -> None:
+        if not len(self._spotrec_xy_series):
+            return
+        if self._spotrec_running or self._spotrec_proc is not None:
+            return
         fps = self._spotrec_actual_fps
         if not fps or fps <= 0.0:
             fps = self._parse_float(self._spotrec_fps_var.get()) or 1.0
+        model = self._theta_recon_lut(self._active_theta_medium_key())
+        figures = recording_diagnostics.make_figures(
+            self._spotrec_xy_series, self._spotrec_intensity_series, fps, model,
+            spectrum_source=self._spotrec_spectrum_source_var.get(),
+            background_subtracted=self._spotrec_background_applied)
+        for key, figure in figures.items():
+            photo = ImageTk.PhotoImage(self._mpl_fig_to_image(figure))
+            self._spotrec_plot_labels[key].configure(image=photo)
+            self._spotrec_plot_refs[key] = photo
+            figure.clear()
+        basis = "camera readback" if self._spotrec_actual_fps else "requested FPS fallback — timing unverified"
+        self._spotrec_plot_info_var.set(
+            f"{len(self._spotrec_xy_series):,} exposures · time = frame index / {fps:.3f} FPS ({basis}).\n"
+            f"θ: {model['label']}, NA {model['na_hole']:.2f}–{model['na_out']:.2f}; r limit {model['r_max']:.3f}.\n"
+            "Above-limit r is retained in r/XY; θ has gaps. Intensity uses the saved pixels in the same ROI.\n"
+            "These plots do not automatically exclude sensor saturation; inspect recording quality before interpreting angles.")
 
-        xy = list(self._spotrec_xy_series)
-        phi = list(self._spotrec_phi_series)
-        self._update_spotrec_brownian_label(phi, fps)
-
-        if self._spotrec_xy_label is not None:
-            img = self._make_xy_scatter_image(xy)
-            img = img.resize((320, 320), resample=Image.BILINEAR)
-            photo = ImageTk.PhotoImage(img)
-            self._spotrec_xy_label.configure(image=photo)
-            self._spotrec_xy_ref = photo
-
-        if self._spotrec_phi_label is not None:
-            img = self._make_phi_plot_image(phi, fps)
-            img = img.resize((320, 180), resample=Image.BILINEAR)
-            photo = ImageTk.PhotoImage(img)
-            self._spotrec_phi_label.configure(image=photo)
-            self._spotrec_phi_ref = photo
-
-        if self._spotrec_fft_label is not None:
-            img = self._make_fft_image(phi, fps)
-            img = img.resize((320, 220), resample=Image.BILINEAR)
-            photo = ImageTk.PhotoImage(img)
-            self._spotrec_fft_label.configure(image=photo)
-            self._spotrec_fft_ref = photo
-
-        m = self._directionality_metrics(xy, fps)
-        if m is None:
-            self._spotrec_dir_var.set("B: -")
-            if self._spotrec_dir_label is not None:
-                self._spotrec_dir_label.configure(image="")
-            if self._spotrec_hand_label is not None:
-                self._spotrec_hand_label.configure(image="")
-            return
-
-        b = m.get("B")
-        if b is None:
-            self._spotrec_dir_var.set("B: -")
-        else:
-            self._spotrec_dir_var.set(f"B: {float(b):.3f}")
-
-        if self._spotrec_dir_label is not None:
-            img = self._make_directionality_psd_image(m)
-            img = img.resize((320, 220), resample=Image.BILINEAR)
-            photo = ImageTk.PhotoImage(img)
-            self._spotrec_dir_label.configure(image=photo)
-            self._spotrec_dir_ref = photo
-
-        if self._spotrec_hand_label is not None:
-            img = self._make_handedness_image(m)
-            img = img.resize((320, 220), resample=Image.BILINEAR)
-            photo = ImageTk.PhotoImage(img)
-            self._spotrec_hand_label.configure(image=photo)
-            self._spotrec_hand_ref = photo
-
-    def _spotrec_save(self) -> None:
-        if self._spotrec_tmp_path is None:
-            return
-        path = filedialog.asksaveasfilename(
-            title="Save spot recording",
-            defaultextension=".npy",
-            filetypes=[("NumPy files", "*.npy"), ("All files", "*.*")],
-            initialdir=str(Path.cwd()),
-        )
-        if not path:
-            return
-        dest = Path(path)
-        try:
-            if dest.exists():
-                if not messagebox.askyesno("Overwrite", "File exists. Overwrite?"):
-                    return
-            shutil.copy2(self._spotrec_tmp_path, dest)
-            src_json = self._recording_sidecar_path(Path(self._spotrec_tmp_path))
-            if src_json.exists():
-                metadata = json.loads(src_json.read_text(encoding="utf-8"))
-                for section in ("actual", "fetch_frames_output"):
-                    diagnostic = metadata.get(section, {}).get("raw_peak")
-                    if diagnostic:
-                        source = src_json.parent / diagnostic["path"]
-                        copied = dest.parent / "diagnostics" / (dest.stem + "_raw_peak.npy")
-                        copied.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(source, copied)
-                        diagnostic["path"] = copied.relative_to(dest.parent).as_posix()
-                metadata["npy_file"] = dest.name
-                metadata["npy_path"] = str(dest)
-                self._write_json_atomic(self._recording_sidecar_path(dest), metadata)
-            self._spotrec_status_var.set(f"Saved copy: {dest.name}")
-        except Exception as e:
-            messagebox.showerror("Save failed", str(e))
+    def _spotrec_clear_plots(self, message="No recording loaded."):
+        for label in self._spotrec_plot_labels.values():
+            label.configure(image="")
+        self._spotrec_plot_refs.clear()
+        self._spotrec_plot_info_var.set(message)
 
     def _spotrec_discard(self) -> None:
         if self._spotrec_tmp_path is None:
             return
         kept_name = Path(self._spotrec_tmp_path).name
         self._spotrec_tmp_path = None
-        if self._spotrec_save_btn is not None:
-            self._spotrec_save_btn.state(["disabled"])
+        self._spotrec_xy_series = []
+        self._spotrec_phi_series = []
+        self._spotrec_intensity_series = []
+        self._spotrec_clear_plots("Recording closed; saved file retained.")
         if self._spotrec_discard_btn is not None:
             self._spotrec_discard_btn.state(["disabled"])
-        self._spotrec_status_var.set(f"Discarded from UI (kept file: {kept_name})")
+        self._spotrec_status_var.set(f"Plots cleared; saved file kept: {kept_name}")
 
     def _on_smap_click(self, event) -> None:
         """
@@ -6543,7 +5348,7 @@ class BasicVideoPlayer:
         # Convert to canvas coordinates (accounts for scrolling).
         x = float(self._smap_canvas.canvasx(event.x))
         y = float(self._smap_canvas.canvasy(event.y))
-        scale = float(self.S_MAP_DISPLAY_SCALE)
+        scale = self._smap_display_scale()
         if scale <= 0.0:
             return
         fx = x / scale
@@ -6578,8 +5383,19 @@ class BasicVideoPlayer:
             raise ValueError("ROI must be between 2 and 1024 sensor pixels.")
         return size - size % 2
 
+    def _on_shared_roi_changed(self, *_args) -> None:
+        if self._spotrec_running or self._spotrec_proc is not None:
+            return  # The acquisition and its preview use the frozen start settings.
+        if not self._live_intensity_running:
+            self._live_reset_xy_preview()
+        self._spotrec_update_preview(gray_frame=self._live_last_frame)
+
+    def _apply_analyser_settings(self) -> None:
+        if self._live_intensity_running:
+            self._apply_magnifier_roi()
+
     def _apply_magnifier_roi(self) -> None:
-        if self._spotrec_running or self._live_capture_running or self._stationary_capture_running:
+        if self._spotrec_running or self._spotrec_proc is not None or self._live_capture_running:
             messagebox.showinfo("ROI", "Finish the current recording before changing ROI/settings.")
             return
         if self._intensity_diagnostic.active or self._intensity_tuner.active is not None:
@@ -6604,16 +5420,28 @@ class BasicVideoPlayer:
         if self._live_zoom_center is None:
             messagebox.showinfo("Spot", "Click a rod in the live image first.")
             return
+        try:
+            roi = self._normalised_roi_size(self._live_capture_roi_var.get())
+        except (ValueError, OverflowError):
+            messagebox.showerror("Spot", "Enter a valid ROI size before opening Spot recording.")
+            return
+        self._spotrec_size_var.set(str(roi))
         self._set_selected_center_override(self._live_zoom_center, source="manual live")
         self._spotrec_center_offset = (0, 0)
         self._update_spotrec_label()
         self._notebook.select(self._spotrec_tab)
 
     def _arm_add_spot(self) -> None:
+        if self._analysis_detection_mode == moving_spots.MODE_NAME:
+            messagebox.showinfo("Moving sample", "Inspect track candidates and adjust the motion settings. Manual fixed-centre additions are not used in this mode.")
+            return
         self._manual_add_armed = not self._manual_add_armed
         self.bottom_var.set("Click the map to add a spot; press Add again to cancel." if self._manual_add_armed else "Add cancelled.")
 
     def _remove_manual_spot(self) -> None:
+        if self._analysis_detection_mode == moving_spots.MODE_NAME:
+            messagebox.showinfo("Moving sample", "Track exclusions are listed in Inspect stage / tracks. Change the motion settings and update analysis.")
+            return
         if self._spot_centers:
             self._edit_manual_spot(self._spot_centers[self._spot_idx], remove=True)
 
@@ -6675,12 +5503,19 @@ class BasicVideoPlayer:
         u8[x == 0.0] = 0
         return u8
 
+    def _smap_display_scale(self) -> float:
+        # Small imported/synthetic fields should remain inspectable. Keep the
+        # image, markers and click-to-sensor conversion on the identical scale.
+        if self._s_map is None:
+            return float(self.S_MAP_DISPLAY_SCALE)
+        return max(float(self.S_MAP_DISPLAY_SCALE), min(2.0, 640.0 / max(self._s_map.shape)))
+
     def _set_smap_background(self) -> None:
         if self._smap_canvas is None or self._s_map is None:
             return
         u8 = self._smap_preview_u8(self._s_map)
         h, w = u8.shape
-        scale = float(self.S_MAP_DISPLAY_SCALE)
+        scale = self._smap_display_scale()
         out_w = max(1, int(round(w * scale)))
         out_h = max(1, int(round(h * scale)))
         img = Image.fromarray(u8).resize((out_w, out_h), resample=Image.BILINEAR).convert("RGB")
@@ -6713,7 +5548,7 @@ class BasicVideoPlayer:
         if not self._spot_centers:
             return
 
-        scale = float(self.S_MAP_DISPLAY_SCALE)
+        scale = self._smap_display_scale()
         r = float(self.S_MAP_RING_R) * scale
         # Build overlay incrementally to avoid UI freezes on many candidates.
         # Pop from the end for O(1) per element (order doesn't matter for rings).
@@ -6994,7 +5829,7 @@ class BasicVideoPlayer:
         if not spots:
             return 0
 
-        exp_ms = float(self.STATIONARY_REC_MAX_EXP_MS_DEFAULT)
+        exp_ms = float(self.ROI_EXPOSURE_MS_DEFAULT)
         n_frames = int(self.AUTO_INSPECT_FRAMES)
         roi_raw = int(self.AUTO_INSPECT_ROI_RAW)
         total = len(spots)
@@ -7162,9 +5997,10 @@ class BasicVideoPlayer:
         s_map_int: np.ndarray,
         centers_full: list[tuple[float, float]],
         seed_frames: bool = True,
+        sort_centers: bool = True,
     ) -> None:
         # Sort spots by S value (descending) so "Spot 1" is the strongest candidate.
-        if s_map_int is not None and centers_full:
+        if sort_centers and s_map_int is not None and centers_full:
             scored: list[tuple[float, tuple[float, float]]] = []
             h_int, w_int = s_map_int.shape
             h_full, w_full = s_map_full.shape
@@ -7268,7 +6104,7 @@ class BasicVideoPlayer:
                 self._xy_frames_processed = used
                 self._phi_frames_processed = used
 
-        if self._analysis_detection_mode != "Intensity":
+        if self._analysis_detection_mode == "Time variation":
             self._sort_spots_by_xy_range()
         # Refresh the overview image + overlay on the UI thread.
         self._ui_call(self._set_smap_background)
@@ -7486,92 +6322,8 @@ class BasicVideoPlayer:
         return Image.fromarray(buf)
 
     def _spotrec_brownian_metrics(self, phi_series: list[float], fs: float) -> Optional[dict]:
-        phi = np.asarray(phi_series, dtype=np.float64)
-        if phi.ndim != 1:
-            return None
-        phi = phi[np.isfinite(phi)]
-        if phi.size < 20:
-            return None
-        # A rod's azimuth is pi-periodic; unwrap 2*phi before halving.
-        phi = np.unwrap(2.0 * phi) / 2.0
-
-        nphi = int(phi.size)
-        max_lag = int(max(5, min(nphi - 1, int(round(0.9 * (nphi - 1))))))
-        if max_lag < 5:
-            return None
-        if max_lag <= 2500:
-            lags = np.arange(1, max_lag + 1, dtype=np.int32)
-        else:
-            m = 2200
-            u = np.linspace(0.0, 1.0, m)
-            frac = 1.0 - np.power(1.0 - u, 3.0)
-            core = 1 + np.round(frac * float(max_lag - 1)).astype(np.int32)
-            head = np.arange(1, min(140, max_lag) + 1, dtype=np.int32)
-            tail = np.arange(max(1, max_lag - 320), max_lag + 1, dtype=np.int32)
-            lags = np.unique(np.concatenate([head, core, tail]).astype(np.int32))
-
-        fs_use = max(1e-9, float(fs))
-        tau = lags.astype(np.float64) / fs_use
-        msd = np.empty((lags.size,), dtype=np.float64)
-        for i, k in enumerate(lags):
-            delta = phi[k:] - phi[:-k]
-            msd[i] = float(np.mean(delta * delta)) if delta.size else np.nan
-
-        valid = np.isfinite(msd) & np.isfinite(tau) & (msd > 0.0) & (tau > 0.0)
-        alpha = float("nan")
-        r2_log = float("nan")
-        if int(np.count_nonzero(valid)) >= 5:
-            lt = np.log(tau[valid])
-            lm = np.log(msd[valid])
-            p = np.polyfit(lt, lm, 1)
-            alpha = float(p[0])
-            pred = np.polyval(p, lt)
-            ss_res = float(np.sum((lm - pred) ** 2))
-            ss_tot = float(np.sum((lm - np.mean(lm)) ** 2))
-            r2_log = (1.0 - (ss_res / ss_tot)) if ss_tot > 1e-18 else 1.0
-
-        alpha_tol = 0.25
-        r2_min = 0.95
-        is_brownian = bool(
-            np.isfinite(alpha)
-            and np.isfinite(r2_log)
-            and (abs(alpha - 1.0) <= alpha_tol)
-            and (r2_log >= r2_min)
-        )
-        return {
-            "tau": tau,
-            "msd": msd,
-            "max_lag": int(max_lag),
-            "lag_count": int(lags.size),
-            "alpha": alpha,
-            "r2_log": r2_log,
-            "alpha_tol": float(alpha_tol),
-            "r2_min": float(r2_min),
-            "is_brownian": is_brownian,
-        }
-
-    def _update_spotrec_brownian_label(self, phi_series: list[float], fs: float) -> None:
-        m = self._spotrec_brownian_metrics(phi_series, fs)
-        if m is None:
-            self._spotrec_brownian_var.set("Brownian: -")
-            return
-        alpha = float(m.get("alpha", float("nan")))
-        r2 = float(m.get("r2_log", float("nan")))
-        tol = float(m.get("alpha_tol", 0.25))
-        r2min = float(m.get("r2_min", 0.95))
-        n_lags = int(m.get("lag_count", 0))
-        tau = np.asarray(m.get("tau", []), dtype=np.float64)
-        max_lag_s = float(np.max(tau)) if tau.size else 0.0
-        if np.isfinite(alpha) and np.isfinite(r2):
-            verdict = "Likely Brownian" if bool(m.get("is_brownian", False)) else "Not Brownian"
-            self._spotrec_brownian_var.set(
-                f"Brownian: {verdict} | alpha={alpha:.3f}, R2={r2:.3f} "
-                f"(|alpha-1|<={tol:.2f}, R2>={r2min:.2f}) | lags={n_lags}, max lag={max_lag_s:.3g}s"
-            )
-            return
-        self._spotrec_brownian_var.set(
-            f"Brownian: need >=5 valid lag points | lags={n_lags}, max lag={max_lag_s:.3g}s"
-        )
+        # Kept for callers; the diagnostic no longer assigns a Brownian verdict.
+        return recording_diagnostics.angular_msd(phi_series, fs)
 
     def _directionality_metrics(
         self, xy_series: list[tuple[float, float]], fps: float
@@ -7887,22 +6639,22 @@ class BasicVideoPlayer:
             ring_score_min = float(self._ring_score_min_var.get())
         except ValueError:
             messagebox.showerror(
-                "Spot analysis",
+                "Frame stacks",
                 "DoG k / ring score must be numbers and window must be an integer.",
             )
             return
 
         if k_std < 0.0:
-            messagebox.showerror("Spot analysis", "DoG k must be >= 0.")
+            messagebox.showerror("Spot detection", "DoG k must be >= 0.")
             return
         if win < 3:
-            messagebox.showerror("Spot analysis", "Phi window must be >= 3.")
+            messagebox.showerror("Spot detection", "Spot window must be >= 3.")
             return
         if win % 2 == 0:
-            messagebox.showerror("Spot analysis", "Phi window must be an odd integer (e.g. 19).")
+            messagebox.showerror("Spot detection", "Spot window must be an odd integer (e.g. 19).")
             return
         if not (0.0 <= ring_score_min <= 1.0):
-            messagebox.showerror("Spot analysis", "Min hollowness score must be between 0 and 1.")
+            messagebox.showerror("Spot detection", "Min XY ring score must be between 0 and 1.")
             return
 
         k_std = float(k_std)
@@ -7920,21 +6672,20 @@ class BasicVideoPlayer:
         self._spot_window_cache_size = None
         self._spot_view_cache = []
 
-        if self._detection_mode_var.get() == "Intensity" or self._analysis_detection_mode == "Intensity":
+        if self._detection_mode_var.get() != "Time variation" or self._analysis_detection_mode != "Time variation":
             path = self.video_path
             if path and self._close_video():
                 self._load_source(path)
             return
 
         if self._s_map is None:
-            messagebox.showinfo("Spot analysis", "S_map is not ready yet.")
+            messagebox.showinfo("Spot detection", "S_map is not ready yet.")
             return
 
         if not recompute_needed and self._spot_centers:
             # Only ring score changed; re-apply ring filter to current candidates.
             self._apply_ring_filter(force=True)
             self._update_spot_view()
-            self._refresh_stationary_candidates(True)
             return
 
         centers = self._find_centers_on_s_map(self._s_map)
@@ -7945,12 +6696,12 @@ class BasicVideoPlayer:
         self._apply_ring_filter(force=True)
         self._show_st2_popup(self._s_map)
         self._update_spot_view()
-        self._refresh_stationary_candidates(False)
         self._refresh_spot_brightness()
 
     def _update_spot_view(self) -> None:
         if not self._spot_centers or self._s_map is None:
             self._spot_status_var.set("Spot 0 / 0")
+            self._spot_variation_var.set("No spot selected.")
             self.spot_prev_btn.configure(state=tk.DISABLED)
             self.spot_next_btn.configure(state=tk.DISABLED)
             self._spot_img_label.configure(image="")
@@ -8041,10 +6792,27 @@ class BasicVideoPlayer:
         cache_entry = None
         if self._spot_view_cache and len(self._spot_view_cache) == n:
             cache_entry = self._spot_view_cache[self._spot_idx]
+        summary = recording_diagnostics.xy_summary(xy_series)
+        if self._moving_result is not None and len(self._moving_result['selected_indices']):
+            j = self._moving_result['selected_indices'][self._spot_idx]
+            track = self._moving_result['tracks'][j]
+            self._moving_status_var.set(
+                f"Track {track['id']}: {track['detections']}/{self._moving_result['count']} detections; "
+                f"median match error {track['error']:.2f} px.\n"
+                "Map coordinates refer to frame 1. Reselect in Live view before recording.")
+        if summary["n_valid"]:
+            self._spot_variation_var.set(
+                f"{summary['n_valid']}/{summary['n_frames']} finite X/Y samples · "
+                f"mean r {summary['r_mean']:.3f} · r SD {summary['r_std']:.3f}\n"
+                f"XY spread (p86−p14): X {summary['xy_p14_p86_spread_x']:.3f}, "
+                f"Y {summary['xy_p14_p86_spread_y']:.3f}\n"
+                "Measured variation; includes noise and background.")
+        else:
+            self._spot_variation_var.set("No valid X/Y samples.")
         fps_key = round(float(plot_fps), 6) if plot_fps and plot_fps > 0.0 else 0.0
         self._theta_img_ref = ImageTk.PhotoImage(self._make_theta_plot_image(xy_series, plot_fps))
         self._theta_img_label.configure(image=self._theta_img_ref)
-        if self._analysis_detection_mode == "Intensity":
+        if self._analysis_detection_mode != "Time variation":
             self._render_intensity_spot_series(xy_series, phi_series, plot_fps)
             self._spot_status_var.set(f"Spot {self._spot_idx + 1} / {n}")
             return
@@ -8368,6 +7136,8 @@ class BasicVideoPlayer:
         if gray is None or not self._spot_centers:
             return
         cx, cy = self._spot_centers[self._spot_idx]
+        if self._moving_result is not None:
+            cx, cy = np.array([cx, cy])+self._moving_result['pose'][i]
         raw_u8, s_u8 = self._spot_playback_windows(gray, cx, cy)
 
         size_px = int(self._spot_window_size) * int(self._spot_scale)
@@ -8382,9 +7152,9 @@ class BasicVideoPlayer:
         self._play_s_ref = s_tk
         self._play_status_var.set(f"Frame {i + 1}/{total}")
         if raw_u8.size:
-            self._play_raw_max_var.set(f"Max raw: {int(raw_u8.max())}")
+            self._play_raw_max_var.set(f"Peak saved pixel (0–255 display): {int(raw_u8.max())}")
         else:
-            self._play_raw_max_var.set("Max raw: -")
+            self._play_raw_max_var.set("Peak saved pixel: -")
 
     def _spot_playback_tick(self) -> None:
         if not self._play_running:
@@ -8500,7 +7270,7 @@ class BasicVideoPlayer:
             return
 
         pop = tk.Toplevel(self.root)
-        pop.title("Spot playback (Raw + S-space)")
+        pop.title("Spot crop replay (saved pixels + polarization contrast)")
         pop.protocol("WM_DELETE_WINDOW", self._close_spot_playback)
         self._play_popup = pop
 
@@ -8520,8 +7290,8 @@ class BasicVideoPlayer:
         right = ttk.Frame(body)
         right.grid(row=0, column=1, sticky="nsew")
 
-        ttk.Label(left, text="Raw (mosaic)").pack(side=tk.TOP, anchor="w")
-        ttk.Label(right, text="S-space (unnormalised)").pack(side=tk.TOP, anchor="w")
+        ttk.Label(left, text="Saved pixels (analyser mosaic)").pack(side=tk.TOP, anchor="w")
+        ttk.Label(right, text="Polarization contrast (per-frame, scaled display)").pack(side=tk.TOP, anchor="w")
 
         self._play_raw_label = ttk.Label(left)
         self._play_raw_label.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -8544,6 +7314,9 @@ class BasicVideoPlayer:
         self._brightness_frames += 1
 
     def _refresh_spot_brightness(self) -> None:
+        if self._moving_result is not None:
+            self._refresh_moving_brightness()
+            return
         peak = self._brightness_peak
         for item in self._brightness_table.get_children():
             self._brightness_table.delete(item)
@@ -8577,6 +7350,10 @@ class BasicVideoPlayer:
             self.bottom_var.set("")
             return
         self._analysis_finished = True
+        if self._analysis_detection_mode == moving_spots.MODE_NAME:
+            self._auto_inspect_chk.state(["disabled"])
+            self.bottom_var.set(self._moving_result['message'] if self._moving_result else "Moving sample analysis incomplete.")
+            return
         if self._analysis_detection_mode == "Intensity":
             self._auto_inspect_chk.state(["disabled"])
             self.bottom_var.set(f"Intensity analysis complete: {len(self._spot_centers)} spots, {self.proc_done} frames")
@@ -8616,6 +7393,9 @@ class BasicVideoPlayer:
         return self._load_avi_source(path)
 
     def _load_avi_source(self, path: str) -> bool:
+        if self._detection_mode_var.get() == moving_spots.MODE_NAME:
+            messagebox.showerror("Moving sample", "Use a native grayscale NPY frame stack for this experimental mode.")
+            return False
         cap = cv2.VideoCapture(path, cv2.CAP_AVFOUNDATION)
         if not cap.isOpened():
             cap = cv2.VideoCapture(path)
@@ -8650,8 +7430,7 @@ class BasicVideoPlayer:
         fps = float(self.cap.get(cv2.CAP_PROP_FPS)) or 0.0
         self.source_fps = fps if fps > 1.0 else 30.0
 
-        self._start_after_load(gray0)
-        return True
+        return self._start_after_load(gray0) is not False
 
     def _load_npy_source(self, path: str) -> bool:
         # Detect Git LFS pointer files early so we can give a clear error.
@@ -8750,15 +7529,35 @@ class BasicVideoPlayer:
         self._source_recording_metadata = metadata
         self._source_phase = phase_meta
 
-        self._start_after_load(gray0)
-        return True
+        return self._start_after_load(gray0) is not False
 
     def _start_after_load(self, gray0: np.ndarray) -> None:
         self._brightness_peak = None
         self._brightness_frames = 0
         self._analysis_detection_mode = self._detection_mode_var.get()
+        self._close_moving_inspector()
+        self._moving_result = None
+        if self._analysis_detection_mode == moving_spots.MODE_NAME:
+            try:
+                display_window = int(self._spot_win_var.get())
+                if display_window < 3 or display_window % 2 == 0:
+                    raise ValueError("Spot window must be an odd number of sensor pixels, at least 3.")
+                self._moving_settings = moving_spots.Settings(k=float(self._moving_k_var.get()),
+                    min_frames=int(self._moving_min_frames_var.get()), tolerance=float(self._moving_tolerance_var.get()),
+                    require_positive=self._moving_positive_var.get(), window=display_window-1)
+                self._moving_settings.validate()
+                if self.source_kind != "npy" or self.npy_frames.ndim != 3 or not self.npy_has_frames_dim:
+                    raise ValueError("Use a native grayscale NPY frame stack (frame, y, x).")
+            except ValueError as exc:
+                self._show_error("Moving sample", str(exc))
+                return False
+            self._spot_window_size = display_window
+            self._manual_add_armed = False
+            self._moving_status_var.set("Estimating stage motion…")
+        else:
+            self._moving_status_var.set("For a deliberately translated sample; NPY stacks only.")
         for widget in (self._ring_score_entry, self._motion_range_checkbox):
-            widget.state(["disabled"] if self._analysis_detection_mode == "Intensity" else ["!disabled"])
+            widget.state(["disabled"] if self._analysis_detection_mode != "Time variation" else ["!disabled"])
         self._intensity_channels = None
         self._intensity_mean_frame = None
         if self._intensity_distribution_window is not None:
@@ -8817,12 +7616,9 @@ class BasicVideoPlayer:
         self._phi_frames_processed = 0
         self._spot_idx = 0
         self._set_selected_center_override(None, source="analysis")
-        self._stationary_candidates = []
-        self._stationary_idx = 0
         self._spotrec_preview_frame_i = 0
         self._reset_live_tracking(keep_shift=False)
         self._update_spot_view()
-        self._update_stationary_view()
 
         # Start recon thread (consumes queue, processes EVERY frame)
         H, W = gray0.shape
@@ -9017,19 +7813,28 @@ class BasicVideoPlayer:
             label.configure(image=image)
             setattr(self, reference, image)
 
+    def _sync_intensity_average_control(self, *_args):
+        self._intensity_average_combo.configure(
+            state="readonly" if self._intensity_window_var.get() == "All" else "disabled")
+
     def _intensity_distribution_data(self):
-        if self._analysis_detection_mode != "Intensity" or not self._analysis_finished or self._intensity_channels is None:
-            raise ValueError("Complete an intensity analysis first.")
+        if self._moving_result is not None and not self._moving_result['reliable']:
+            raise ValueError(self._moving_result['message'])
+        if self._analysis_detection_mode == "Time variation" or not self._analysis_finished or self._intensity_channels is None:
+            raise ValueError("Complete an Intensity or Moving sample analysis first.")
         if self._intensity_channels.shape[1] == 0:
-            raise ValueError("No intensity spots detected. Adjust DoG k and update analysis.")
-        text = self._intensity_window_var.get().strip()
-        window = None if text.lower() == "all" else int(text)
-        if window is not None and window < 1:
-            raise ValueError("Frames / average must be All or a positive integer.")
+            raise ValueError("No eligible spots. Inspect the detection settings / track exclusions and update analysis.")
+        mode = self._intensity_window_var.get()
+        if mode not in ("1", "All"):
+            raise ValueError("Choose Each frame (1) or All frames.")
+        individual = mode == "1"
+        window = 1 if individual else None
         frame_count, spot_count, _ = self._intensity_channels.shape
         if ((frame_count-1)//(window or frame_count)+1)*spot_count > 100_000:
-            raise ValueError("More than 100,000 averages requested. Increase frames / average.")
-        method = self._intensity_average_var.get()
+            raise ValueError("More than 100,000 spot-frame measurements. Choose All frames or open a shorter recording.")
+        # With a single frame there is no averaging space: ignore the remembered
+        # All-frames selection, and recover that frame's normalized X/Y directly.
+        method = "Anisotropy X/Y" if individual else self._intensity_average_var.get()
         model = self._intensity_medium_var.get()
         if model not in self.THETA_RECON_MODELS:
             raise ValueError("Choose a listed theta model.")
@@ -9039,7 +7844,12 @@ class BasicVideoPlayer:
         clipped = np.zeros(spot_count, dtype=bool)
         raw_verified = False
         clipping_source = "Raw clipping evidence unavailable"
-        if self._brightness_peak is not None:
+        if self._analysis_detection_mode == moving_spots.MODE_NAME and self._moving_result is not None:
+            raw_verified = self._moving_result['raw_verified']
+            clipping_source = self._moving_result['clipping_source']
+            clipped = np.array([self._moving_result['tracks'][j]['clipped']
+                                for j in self._moving_result['selected_indices']], dtype=bool)
+        elif self._brightness_peak is not None:
             peak, full_scale, raw_verified, clipping_source = brightness_source(
                 Path(self.video_path), self._source_recording_metadata,
                 self._brightness_peak, self._brightness_frames)
@@ -9063,7 +7873,9 @@ class BasicVideoPlayer:
             "channel_order": ["I0", "I90", "I45", "I135"],
             "channel_values": "Mean saved DN; no additional background subtraction or display stretching",
             "sensor_origin": list(self._intensity_origin), "origin_source": self._intensity_origin_source,
-            "averaging": method, "window_frames": window or frame_count, "partial_last_window": "included",
+            "averaging": "None (individual frames)" if individual else method,
+            "frame_mode": "each" if individual else "all",
+            "window_frames": window or frame_count, "partial_last_window": "included",
             "manual_spot_edits": self._manual_spot_edits.get(str(self.video_path), {}),
             "theta_model_key": model, "theta_model": dict(self.THETA_RECON_MODELS[model]),
             "calibration_status": "Fresnel + BFP + circular hole theory; no APD matrix applied; not sample-validated",
@@ -9071,7 +7883,7 @@ class BasicVideoPlayer:
             "ambiguity": "No unique 3D polarity/tilt-sign recovery; continuity assumes no unresolved azimuth jumps above 90 deg between valid samples",
             "projection": "(nx,ny)/(1+nz), folded upper half disk",
             "density_measure": "Probability per projected-plane area; equal weight per valid rod/window, not solid-angle density",
-            "theta_measure": "5 degree bin counts of the same mean orientations; one per rod with All, otherwise one per rod/window",
+            "theta_measure": "5 degree bin counts; one orientation per valid spot/frame with Each frame, one mean per spot with All",
             "theta_solid_angle": "pi*(cos(theta_low)-cos(theta_high)); phi range 0..pi; probability per steradian, geometry only",
             "clipping_source": clipping_source, "raw_clipping_verified": bool(raw_verified),
             "excluded_clipped_spots": int(clipped.sum()),
@@ -9080,6 +7892,19 @@ class BasicVideoPlayer:
             "valid_averages": int(np.isfinite(result["projected"]).all(axis=-1).sum()),
             "total_averages": int(np.prod(result["projected"].shape[:2])),
         }
+        if self._analysis_detection_mode == moving_spots.MODE_NAME:
+            moving = self._moving_result
+            metadata.update(detector="Per-frame DoG peaks linked by verified sample translation (experimental)",
+                dog_k=moving['settings']['k'], dog_min_area=None, dog_max_area=None,
+                moving_settings=moving['settings'], stage_pairs=moving['pairs'],
+                stage_reference="Frame 1; translation only; temporal minimum for registration only",
+                exported_image="reference_frame: first saved exposure, without temporal averaging",
+                exported_bounds="Frame-1 bounds only; recompute tracked bounds from centers + stage_pose with moving_settings.window",
+                selection="Repeated detections, motion better than fixed position, full aperture in every frame; saturation and overlapping apertures excluded",
+                track_records=moving['tracks'], manual_spot_edits={},
+                excluded_candidate_tracks=len(moving['tracks'])-len(moving['selected_indices']))
+            result.update(stage_pose=moving['pose'], accepted_track_indices=moving['selected_indices'],
+                          track_centers=moving['centers'], track_match_errors=moving['match_errors'])
         return result, metadata
 
     def _save_intensity_distribution(self, result, metadata):
@@ -9091,10 +7916,11 @@ class BasicVideoPlayer:
         path = Path(selected)
         temporary = path.with_suffix(path.suffix + ".tmp")
         try:
+            image_key = "reference_frame" if "moving_settings" in metadata else "mean_frame"
             with temporary.open("wb") as output:
                 np.savez(output, **result, channels=self._intensity_channels,
                          centers=np.asarray(self._spot_centers_all), bounds=np.asarray(self._spot_bounds_int_all),
-                         mean_frame=self._intensity_mean_frame,
+                         **{image_key: self._intensity_mean_frame},
                          metadata_json=np.asarray(json.dumps(metadata, allow_nan=False)))
             temporary.replace(path)
             self.bottom_var.set(f"Saved intensity analysis: {path}")
@@ -9116,7 +7942,7 @@ class BasicVideoPlayer:
             self._intensity_distribution_window.destroy()
         popup = tk.Toplevel(self.root)
         self._intensity_distribution_window = popup
-        popup.title(f"Intensity orientation: {Path(self.video_path).name}")
+        popup.title(f"Orientation: {Path(self.video_path).name}")
         popup.geometry("1040x640")
         popup.minsize(860, 540)
         def close():
@@ -9126,8 +7952,9 @@ class BasicVideoPlayer:
         toolbar = ttk.Frame(popup, padding=8)
         toolbar.pack(fill=tk.X)
         ttk.Button(toolbar, text="Save analysis", command=lambda: self._save_intensity_distribution(result, metadata)).pack(side=tk.LEFT)
-        ttk.Label(toolbar, text=f"{len(self._spot_centers_all)} detected spots | {metadata['valid_averages']}/{metadata['total_averages']} valid averages | {metadata['averaging']}").pack(side=tk.LEFT, padx=12)
-        ttk.Label(popup, text=f"{self.THETA_RECON_MODELS[metadata['theta_model_key']]['label']} | {metadata['window_frames']} frames / average | phi mod 180 deg, +z representative",
+        ttk.Label(toolbar, text=f"{len(self._spot_centers_all)} detected spots | {metadata['valid_averages']}/{metadata['total_averages']} valid orientations | {metadata['averaging']}").pack(side=tk.LEFT, padx=12)
+        frame_description = "Each frame separately" if metadata["frame_mode"] == "each" else f"All {metadata['window_frames']} frames averaged per spot"
+        ttk.Label(popup, text=f"{self.THETA_RECON_MODELS[metadata['theta_model_key']]['label']} | {frame_description} | phi mod 180 deg, +z representative",
                   padding=(8, 0, 8, 4)).pack(anchor="w")
         source = next((entry for entry in self._source_recording_metadata if "conditions" in entry), {})
         condition = source.get("conditions", {})
@@ -9142,9 +7969,9 @@ class BasicVideoPlayer:
         theta_tab, projection_tab = ttk.Frame(tabs), ttk.Frame(tabs)
         tabs.add(theta_tab, text="Theta distribution")
         tabs.add(projection_tab, text="Sphere / projection")
-        unit = "spots" if result["directions"].shape[0] == 1 else "spot/window averages"
-        ttk.Label(theta_tab, text=("One mean orientation per detected spot" if unit == "spots" else
-                  "Multiple windows per rod: these averages are not independent rods") +
+        unit = "spot-frame measurements" if metadata["frame_mode"] == "each" else "spot means"
+        ttk.Label(theta_tab, text=("One orientation per spot per frame; repeated frames are not independent rods" if metadata["frame_mode"] == "each" else
+                  "One mean orientation per detected spot") +
                   " | theta: 0° = optical axis; 90° = coverslip plane",
                   padding=8).pack(anchor="w")
         theta_figure = Figure(figsize=(10, 4), dpi=110)
@@ -9162,7 +7989,7 @@ class BasicVideoPlayer:
             axis.set(xlabel="Theta (degrees)", xlim=(0, 90), xticks=np.arange(0, 91, 15))
         theta_figure.tight_layout(pad=1.5)
         ttk.Label(theta_tab, text="5° bins; no smoothing. Fresnel + BFP + hole model, not sample-validated. Invalid orientations omitted.\n"
-                  "Spherical-area correction does not correct detection bias. Use All for a rod population.",
+                  "Spherical-area correction does not correct detection bias. All shows mean directions; 1 shows individual frames.",
                   padding=(8, 0)).pack(anchor="w")
         figure = Figure(figsize=(10, 4.5), dpi=110)
         sphere = figure.add_subplot(131, projection="3d")
@@ -9204,7 +8031,7 @@ class BasicVideoPlayer:
         add_plot(projection_tab, figure)
 
     def _analysis_frame(self, frame):
-        if self._analysis_detection_mode != "Intensity":
+        if self._analysis_detection_mode == "Time variation":
             return _to_gray_u8(frame)
         values = np.asarray(frame)
         if values.ndim == 3 and values.shape[-1] == 1:
@@ -9224,6 +8051,114 @@ class BasicVideoPlayer:
         if self._source_phase:
             return (self._source_phase["phase_x"], self._source_phase["phase_y"]), "phase_marker"
         return (0, 0), "assumed_full_frame"
+
+    def _sync_moving_controls(self, *_args):
+        active = self._detection_mode_var.get() == moving_spots.MODE_NAME
+        if active:
+            self._moving_controls.pack(fill=tk.X, pady=(8, 0), before=self._spot_update_btn)
+        else:
+            self._moving_controls.pack_forget()
+        self._dog_k_entry.state(["disabled"] if active else ["!disabled"])
+        for button in (self._add_spot_btn, self._remove_spot_btn):
+            button.state(["disabled"] if active else ["!disabled"])
+        if active:
+            self._manual_add_armed = False
+
+    def _close_moving_inspector(self):
+        if self._moving_window is not None:
+            try:
+                self._moving_window.destroy()
+            except tk.TclError:
+                pass
+        self._moving_window = None
+
+    def _open_moving_inspector(self):
+        if self._moving_result is None:
+            messagebox.showinfo("Moving sample", "Load a moving NPY stack in Moving sample mode and complete analysis first.")
+            return
+        from polarcam.live.moving_spot_view import open_inspector
+        self._close_moving_inspector()
+        frames = self.npy_frames
+        self._moving_window = open_inspector(self.root, self._moving_result,
+            lambda i: frames[i], float(self.source_fps), str(self.video_path))
+
+    def _refresh_moving_brightness(self):
+        for item in self._brightness_table.get_children():
+            self._brightness_table.delete(item)
+        result = self._moving_result
+        tracks = result['tracks']
+        scale = result.get('full_scale', 4095.)
+        values = np.clip(np.array([t['peak'] for t in tracks])*255/scale, 0, 255)
+        counts, _ = np.histogram(values, BRIGHTNESS_EDGES)
+        self._brightness_summary_var.set(
+            f"{len(tracks)} candidate tracks; {len(result['selected_indices'])} accepted. "
+            f"{sum(t['clipped'] for t in tracks)} at the recorded limit.\n"
+            + result['clipping_source'])
+        for i, count in enumerate(counts):
+            lo, hi = BRIGHTNESS_EDGES[i:i+2]
+            self._brightness_table.insert('', 'end', values=(f'{lo:g}–<{hi:g}' if i < 10 else '250–255 (inclusive)', int(count)))
+
+    def _moving_recon_worker(self, shape):
+        try:
+            processed = 0
+            while not self.stop_event.is_set():
+                if self.decode_done and self.frame_q.empty():
+                    break
+                try:
+                    self.frame_q.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                processed += 1
+                self.proc_done = processed
+            if self.stop_event.is_set():
+                return
+            frame_at = lambda i: self.npy_frames[i]
+            origin, origin_source = self._recorded_intensity_origin()
+            raw_at, raw_peak, scale, verified, clipping_source = moving_clipping_source(
+                Path(self.video_path), self._source_recording_metadata, frame_at,
+                self._brightness_peak, self._brightness_frames)
+            last_update = [0.]
+            def progress(message):
+                now = time.monotonic()
+                if now-last_update[0] >= .25:
+                    last_update[0] = now
+                    self._ui_call(self._moving_status_var.set, message)
+            result = moving_spots.analyze(frame_at, processed, shape, self._moving_settings,
+                origin=origin, raw_at=raw_at, raw_peak=raw_peak, full_scale=scale,
+                raw_verified=verified, clipping_source=clipping_source,
+                progress=progress, stopped=self.stop_event.is_set)
+            if self.stop_event.is_set():
+                return
+            result['full_scale'] = scale
+            chosen = result['selected_indices']
+            centers = [tuple(c) for c in result['centers'][chosen]]
+            first = np.asarray(frame_at(0), dtype=float)
+            detection_map = detect_spinners.intensity_detection_map(first)
+            self._moving_result = result
+            self._init_spot_analysis(detection_map, detection_map, centers, seed_frames=False, sort_centers=False)
+            self._update_spot_bounds_intensity(shape)
+            channels = result['channels'][:, chosen]
+            xy = intensity_spots.anisotropy(channels)
+            with self._analysis_lock:
+                self._spot_xy_series_all = [list(map(tuple, xy[:, j])) for j in range(len(chosen))]
+                self._spot_phi_series_all = [(.5*np.arctan2(xy[:, j, 1], xy[:, j, 0])).tolist() for j in range(len(chosen))]
+                self._spot_xy_series = list(self._spot_xy_series_all)
+                self._spot_phi_series = list(self._spot_phi_series_all)
+                self._xy_frames_processed = processed
+                self._phi_frames_processed = processed
+            self._intensity_channels = channels
+            self._intensity_mean_frame = first  # Moving mode exports the reference frame, not a mean.
+            self._intensity_origin, self._intensity_origin_source = origin, origin_source
+            self._st_popup_done = True
+            self._ui_call(self._update_spot_view)
+            self._ui_call(self._show_finished, True)
+            self._ui_call(self._moving_status_var.set, result['message'])
+        except moving_spots.Cancelled:
+            return
+        except Exception as exc:
+            self.stop_event.set()
+            self._ui_call(self._moving_status_var.set, f"Moving sample failed: {exc}")
+            self._ui_call(self._show_error, "Moving sample", str(exc))
 
     def _intensity_recon_worker(self, shape):
         total = np.zeros(shape, dtype=np.float64)
@@ -9282,6 +8217,9 @@ class BasicVideoPlayer:
             self._ui_call(self._show_error, "Intensity analysis", str(exc))
 
     def _recon_worker(self, shape: tuple[int, int]):
+        if getattr(self, "_analysis_detection_mode", "Time variation") == moving_spots.MODE_NAME:
+            self._moving_recon_worker(shape)
+            return
         if getattr(self, "_analysis_detection_mode", "Time variation") == "Intensity":
             self._intensity_recon_worker(shape)
             return
@@ -9452,7 +8390,6 @@ class BasicVideoPlayer:
             if self._s_map is not None:
                 self._ui_call(self._show_st2_popup, self._s_map)
             self._ui_call(self._update_spot_view)
-        self._ui_call(self._refresh_stationary_candidates, True)
         self._ui_call(self._show_finished, True)
         _append_timing_log(f"[SpotAnalysis] Total analysis time: {time.perf_counter() - t_recon_start:.3f}s")
 
@@ -9485,6 +8422,8 @@ class BasicVideoPlayer:
             self.bottom_var.set("Previous analysis is still stopping. Please retry once it has finished.")
             return False
 
+        self._close_moving_inspector()
+        self._moving_result = None
         # New-source safety: drop all cached images/buffers so repeated opens don't slow down.
         self._clear_all_caches()
         self._show_finished(False)
@@ -9526,7 +8465,7 @@ class BasicVideoPlayer:
         self.decode_done = False
         self._reset_live_tracking(keep_shift=False)
 
-        self.status_var.set("No video loaded")
+        self.status_var.set("No frame stack or video loaded")
         self.bottom_var.set("")
 
         self._q_buf = []
@@ -9550,12 +8489,9 @@ class BasicVideoPlayer:
         self._phi_frames_processed = 0
         self._spot_idx = 0
         self._set_selected_center_override(None, source="analysis")
-        self._stationary_candidates = []
-        self._stationary_idx = 0
         with self._gray_lock:
             self._gray_frames = []
         self._update_spot_view()
-        self._update_stationary_view()
         if self._smap_canvas is not None:
             self._smap_canvas.delete("all")
             self._smap_bg_ref = None

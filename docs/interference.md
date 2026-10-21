@@ -1,5 +1,166 @@
 # Interference tuning: physics, metrics, and workflow
 
+## 21 October update: match exposure to the drive before tuning amplitude
+
+The first target is **one complete drive cycle per actual exposure**:
+`f_drive * T_exposure = 1`. Match the generator to the camera's hardware
+`ExposureTime` readback, not to the requested exposure or the frame rate.
+The camera backend already reads exposure and its supported increment; its
+setter rounds/clamps a request to supported values.
+
+| Actual exposure | One-cycle drive frequency |
+| --- | --- |
+| 1200.000 us | 833.333333 Hz |
+| 1204.819277 us | 830.000000 Hz |
+| 1250.000 us | 800.000000 Hz |
+| 600.000 us | 1666.666667 Hz |
+
+The last row is arithmetic, not a recommendation to drive the existing stage
+at 1667 Hz. Hugh's handover identifies a useful loaded-stage resonance near
+830 Hz. Start with the full-cycle, roughly 1.2 ms case.
+
+In **Live view > High-speed ROI analyser > Exposure / drive timing**, enter the
+generator frequency manually. The panel shows actual camera exposure, the
+one-cycle target frequency, cycles/exposure, signed percent mismatch and
+exposure-minus-period in microseconds. Positive error means the exposure is
+longer than one cycle. The panel is passive: it neither measures nor controls
+the generator, and its decimal places do not establish hardware accuracy.
+No cancellation pass/fail is inferred. It withholds the calculation without
+recent analyser frames or a valid exposure readback, and clears it on Stop.
+The entered frequency is in-session only and is not recording metadata.
+
+### Hardware identified from the 21 October photographs
+
+The generator is a **Thurlby Thandar Instruments TG120**. Its front-panel
+**AUX OUT** supplies TTL pulses at the same frequency as **MAIN OUT**, which
+drives the PI stage controller. Use a TTL-compatible frequency counter or
+oscilloscope frequency/period measurement on AUX OUT, leaving the MAIN OUT
+connection in place. Use a high-impedance measurement input appropriate for
+TTL; the MAIN OUT's 50-ohm specification is not a requirement to terminate
+AUX OUT in 50 ohms. The TG120 frequency dial is specified only to typically
+5% of full scale, so its markings cannot establish an accurate frequency.
+The external instrument supplies the readout and determines its uncertainty.
+Monitor stability across the intended acquisition, not just one reading.
+
+The left PI module is labelled **E-509.C3** and has a **SENSOR MONITOR** socket.
+That is the candidate for measuring sensor-reported stage displacement and
+its waveform. The E-509 manual explicitly distinguishes the older Cx connector
+from the CxA connector; do not assume the current C3A breakout/pinout fits it.
+Verify the old-model cable, channel mapping, calibration and monitor bandwidth
+before use. The generator's AUX signal measures electrical timing; the sensor
+monitor measures the sensor location's motion and does not by itself establish
+the slide's optical displacement. PZT amplifier outputs are not monitor outputs.
+
+Sources: [TG120 manual, specification and operation](https://resources.aimtti.com/manuals/TG120_Instruction_Manual-Iss10.pdf),
+and [PI E-509 manual, front-panel versions and sensor monitor](https://www.artisantg.com/info/Physik_Instrumente_E_509_K039_Manual_2015715112654.pdf).
+
+### Actual exposure in the available lab files
+
+All four sidecars in `data/test_data_10.12` (two frame stacks and two backgrounds)
+request 1.2 ms but report **1194.270270 us**. Their exposure minimum is
+20.216216 us and increment is 6.486486 us. The existing backend's floor-to-grid
+operation reproduces this readback from a 1200 us request. This is a known
+software quantization effect, not evidence of unexplained camera drift.
+
+For that particular readback, the one-cycle frequency is **837.331402 Hz**.
+At an assumed 830 Hz it would span 0.991244324 cycles (0.875568% short); the
+generator frequency was not recorded, so this is a conditional calculation.
+These are historical full-field settings, not a prediction for the current ROI
+mode. Re-read exposure in each mode and after setting changes. The acquisition
+rounding policy is unchanged; use measured/read-back values for matching.
+
+### Choice of calibration sample
+
+Electrical frequency measurement at AUX OUT does not require a particular
+sample. For stage response and optical cancellation, begin with a clean test
+sample containing sparse immobilized rods, prepared and mounted like the
+intended experiment: same slide/coverslip arrangement, holder and clamping,
+liquid and immersion conditions. This is a controlled way to identify the
+rod/background interference while retaining representative mechanical loading.
+A bare coverslip without rods is not a direct test of rod-background interference.
+
+A reused dirty surface can support a preliminary check if isolated fixed rods
+remain visible, but debris and additional scattering make the interpretation
+less specific. Once a working setting is found, recheck cancellation on the
+actual experimental sample, with the same acquisition mode, before recording
+its background. Changing the sample or mounting can change the loaded response;
+the clean calibration does not certify a later mounting. Do not infer that all
+residual structure on a dirty sample must be an exposure-frequency error.
+
+### First lab test
+
+1. Use immobilized rods, background subtraction off, fixed gain and illumination,
+   and an unclipped ROI on a rod with visible interference when mean Z is moved.
+   Keep the mounted slide and stage screws unchanged during the test.
+2. Start near the previously usable drive frequency (~830 Hz), using a modest
+   fixed drive amplitude. Set exposure near `1000 / f_drive` ms, apply it, then
+   read the actual exposure. Either fine-adjust the generator to the panel's
+   `1e6 / exposure_us` target or choose the closest supported exposure and
+   adjust the generator afterwards. Leave frequency fixed for amplitude trials.
+3. Use a frame rate comfortably below the exposure limit, for example request
+   700 fps if the camera supports it. Frame spacing need not equal the drive
+   period. Recheck the actual exposure after changes to acquisition mode or ROI.
+4. If an oscilloscope is available, compare the generator sync/drive period
+   with a camera exposure-active output on the same scope timebase, where
+   the camera model supports this. Confirm the output represents the sensor
+   exposure (global/rolling shutter semantics and I/O delays are model dependent).
+   Measure the exposure width and drive period, not the interval between frames.
+   Check their ratio and stability over the intended recording duration. A
+   practical initial target is mismatch below 0.1% (~1.2 us at 1.2 ms); this is
+   an engineering target, not a guarantee of a particular optical suppression.
+5. Without a scope, the arithmetic is a nominal match. For an optical cross-check,
+   hold generator frequency and amplitude fixed and bracket one period by
+   exposures of about 0.9, 1.0 and 1.1 periods. Repeat at several fixed mean-Z
+   positions and two noncommensurate frame rates (e.g. actual rates near 700 and
+   730 fps for an 830 Hz drive). At the full-period point the drive-related
+   variation between frames should decrease even before amplitude is optimal.
+   Inspect individual polarization channels as well as intensity/X/Y: channel
+   interference can cancel in the total. Compare relative fluctuations and
+   drive-off noise controls, since changing exposure changes photon counts.
+   A quiet trace at one phase or one frame rate is inconclusive. No clear
+   minimum means this test has not established timing; use electrical timing
+   or a better resolved optical measurement rather than declaring a match.
+6. Then keep the timing fixed and tune amplitude while slowly varying mean Z.
+   Check several rods and positions. A constant intensity at fixed Z only
+   establishes temporal stability; a residual static interference bias can remain.
+
+### Why this separates timing from amplitude
+
+For a periodic phase modulation `psi(t)`, the complex residual in one exposure
+is `C = (1/T) integral exp(i*psi(t)) dt`. The interference in channel j is
+proportional to `Re(exp(i*phi_j) * C)`. A whole-period exposure makes C independent
+of exposure start time, for any repeatable periodic waveform. Amplitude and
+waveform determine whether that constant C is zero. The phase-averaging model
+assumes rod/background amplitudes remain approximately constant during a cycle.
+
+At a true full-cycle null, a small duration mismatch alone leaves a residual
+bounded by `abs(f*T - 1)/(f*T)` of the unsuppressed cross-term amplitude.
+Thus exactly 830 Hz with exactly 1200 us gives 0.996 cycles and a bound of
+about 0.402%. It is worth correcting, but this rounded pair alone would not
+explain a large residual under the ideal model. At 600 us and 830 Hz the
+exposure spans only 0.498 cycles: start-phase dependence is a much larger issue.
+
+A forced periodic stage normally follows the drive frequency. A shifted
+mechanical resonance changes displacement gain, phase lag and possibly waveform;
+it does not by itself change the generator frequency. Find a usable mechanical
+response, match exposure to the chosen drive, and recalibrate amplitude if the
+loading changes. Triangle **voltage** does not prove triangle **displacement**,
+especially near resonance. The ideal triangle null is therefore a guide to
+an optical amplitude calibration, not a displacement calibration.
+
+Evidence: Hugh Bowman handover 9 September (full cycle; ~20-fold reported
+suppression, weaker at short exposures), supplied manuscript/SI outline (also
+describe the half-cycle method), and the current camera backend. The SI's
+claim that doubling excursion guarantees cancellation needs the exposure-start
+condition: a half-cycle crossing a turning point need not sample phase uniformly.
+Numerical integration tests cover both full-cycle averaging and this counterexample.
+Hardware timing and optical cancellation remain to be verified on the setup.
+
+Manufacturer references: [IDS exposure setting and sensor-specific increments](https://www.1stvision.com/cameras/IDS/IDS-manuals/en/exposure-time.html),
+[IDS global-shutter exposure signals](https://www.1stvision.com/cameras/IDS/IDS-manuals/en/basics-signal-event-global-shutter-sensor.html),
+[IDS output-line configuration](https://www.1stvision.com/cameras/IDS/IDS-manuals/en/operate-configure-flash.html),
+and [PI waveform bandwidth discussion, printed p. 59](https://www.physikinstrumente.com/fileadmin/user_upload/pi_ceramic/files/catalog_CAT/PI_CAT128E_R3_Piezoelectric_Actuators.pdf).
+
 ## 12 October update: use live traces for manual checks
 
 The experimental fixed-Z spectrum panel has been removed from the GUI. It could
@@ -69,12 +230,13 @@ so:
 
 Two practical limits:
 
-- f0 is a mechanical resonance of the stage and drifts (Hugh's handover:
-  depends on the tightness of the stage screws). If the exposure is no longer
-  1/f0, fringes reappear even at the correct amplitude.
+- The mechanical resonance changes with loading and screw tightness. At fixed
+  generator frequency this changes the motion amplitude and waveform. If the
+  drive frequency is retuned, the exposure must also be rematched to it.
 - Larger amplitude is not better: the rod samples its axial intensity profile
-  during the sweep, so the mean signal itself starts to oscillate. The useful
-  amplitude is "just past one fringe", not "as much as possible".
+  during the sweep, changing the cycle-averaged rod signal and phase weighting.
+  Find the first reproducible optical null; do not assume that an amplitude
+  just beyond the ideal one-fringe excursion is optimal.
 
 ## 2. Why the raw P98-P2 span is not enough
 

@@ -3,6 +3,21 @@
 Companion notes for the short recording guide (17 October 2026).
 The short guide covers acquisition; this reference explains optional analysis controls.
 
+## Exposure and interference-drive timing
+
+Open **Live view > High-speed ROI analyser > Exposure / drive timing** while
+the analyser runs. Enter the signal generator's frequency in Hz. The readout
+uses the actual camera exposure to calculate the one-cycle target `1/T`,
+cycles per exposure, percent mismatch and duration mismatch. It does not use
+FPS as the exposure duration. An entry of 830 Hz with actual exposure 1200 us
+shows 0.996 cycles; the one-cycle target is 833.333333 Hz.
+
+This is a passive calculation using a manually entered frequency, not a
+measurement or control of the generator. It makes no claim about cancellation
+or hardware accuracy. The entered frequency is not saved as recording metadata.
+With missing readback, stale frames or a stopped analyser it withholds the
+calculation. See the [frequency-first lab procedure](interference.md).
+
 ## Files and navigation
 
 - **Spot detection** replaces the tab name **Frame stacks**. It still opens or

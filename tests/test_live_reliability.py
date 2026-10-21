@@ -627,6 +627,25 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.assertTrue(self.player._live_mag_enabled_var.get())
         return self.controllers[-1]
 
+    def test_frequency_readout_uses_hardware_exposure_and_rejects_stale_stream(self):
+        controller = self.start_analyser()
+        player = self.player
+        player._interference_frequency_var.set("830")
+        player._live_intensity_last_received_at = live_gui.time.perf_counter()
+        controller.cam.timing.emit({"exposure_us": 1205.0, "resulting_fps": 700.0})
+        text = player._interference_timing_var.get()
+        self.assertIn("Camera exposure: 1205.000 us", text)
+        self.assertIn("One-cycle target: 829.875519 Hz", text)
+        self.assertIn("Cycles/exposure: 1.000150000", text)
+        # A frame-rate change must not move the exposure-based target.
+        controller.cam.timing.emit({"exposure_us": 1205.0, "resulting_fps": 730.0})
+        self.assertEqual(player._interference_timing_var.get(), text)
+        player._live_intensity_last_received_at -= 1
+        player._refresh_interference_timing()
+        self.assertIn("unverified", player._interference_timing_var.get())
+        player._stop_live_intensity_analysis()
+        self.assertNotIn("One-cycle target:", player._interference_timing_var.get())
+
     def load_intensity_stack(self, *, blank_frame=False):
         rows, columns = np.indices((32, 32))
         brightness = 200 + 2000*np.exp(-((rows-16)**2+(columns-16)**2)/4.5)

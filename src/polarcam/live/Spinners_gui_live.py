@@ -42,6 +42,7 @@ import Detection_alg_offline as detect_spinners
 from pol_reconstruction import make_qu_reconstructor
 from polarcam.live.recording_io import read_recording_metadata, recording_fps, recording_phase_marker, strip_phase_marker
 from polarcam.live.intensity_tuning import IntensityDiagnostic, IntensityTuner, display_envelope, roi_channel_means
+from polarcam.live.interference_timing import timing_readout
 from polarcam.live import intensity_spots, moving_spots
 from polarcam.live import recording_diagnostics
 from polarcam.optics import camera_theta_models, theta_from_radius
@@ -1567,6 +1568,9 @@ class BasicVideoPlayer:
         self._live_analyser_apply_btn = None
         self._live_intensity_status_var = tk.StringVar(value="Analyser stopped.")
         self._live_analyser_timing_var = tk.StringVar(value="Actual FPS: —")
+        self._interference_frequency_var = tk.StringVar(value="")
+        self._interference_timing_var = tk.StringVar(value="Start the ROI analyser for an actual exposure readback.")
+        self._interference_frequency_var.trace_add("write", self._refresh_interference_timing)
         self._live_analyser_source_var = tk.StringVar(value="Select a region in the full view, then start.")
         self._live_intensity_buffer = deque()
         self._live_intensity_preview_queue = queue.Queue(maxsize=1)
@@ -2039,6 +2043,20 @@ class BasicVideoPlayer:
         self._live_analyser_apply_btn.pack(side=tk.LEFT)
         ttk.Label(analyser, text="Used on Start; Apply updates a running analyser.", wraplength=310).pack(anchor="w")
         ttk.Label(analyser, textvariable=self._live_analyser_timing_var).pack(anchor="w")
+        frequency, self._interference_timing_visible_var = self._live_details(
+            analyser, "Exposure / drive timing", self._refresh_interference_timing)
+        frequency_entry = ttk.Frame(frequency)
+        frequency_entry.pack(fill=tk.X)
+        ttk.Label(frequency_entry, text="Generator Hz (manual)").pack(side=tk.LEFT)
+        ttk.Entry(frequency_entry, textvariable=self._interference_frequency_var, width=13).pack(side=tk.LEFT, padx=4)
+        ttk.Label(frequency, textvariable=self._interference_timing_var,
+                  justify=tk.LEFT, wraplength=300).pack(anchor="w", pady=4)
+        ttk.Label(frequency, text="Calculated from camera readback and your entry.\n"
+                  "Does not measure or control the generator.\n"
+                  "Displayed digits are not a timing accuracy claim.\n"
+                  "Target: one cycle per exposure, not per frame.\n"
+                  "A timing match does not prove cancellation.",
+                  justify=tk.LEFT, wraplength=300).pack(anchor="w")
         digital_gain = ttk.Frame(analyser)
         digital_gain.pack(fill=tk.X)
         ttk.Label(digital_gain, text="Digital gain").pack(side=tk.LEFT)
@@ -2100,6 +2118,19 @@ class BasicVideoPlayer:
 
         ttk.Checkbutton(section, text=title, variable=visible, command=toggle).pack(anchor="w")
         return content, visible
+
+    def _refresh_interference_timing(self, *_args) -> None:
+        if not self._live_intensity_running:
+            text = "Start the ROI analyser for an actual exposure readback."
+        elif self._live_intensity_error:
+            text = f"Camera error: {self._live_intensity_error}"
+        elif (self._live_intensity_last_received_at is None
+              or time.perf_counter() - self._live_intensity_last_received_at > 0.5):
+            text = "Waiting for recent camera frames; timing is unverified."
+        else:
+            timing = self._live_intensity_timing_snapshot or {}
+            text = timing_readout(timing.get("exposure_us"), self._interference_frequency_var.get())
+        self._interference_timing_var.set(text)
 
     def _build_analysis_ui(self, parent: tk.Widget) -> None:
         top = ttk.Frame(parent, padding=8)
@@ -3431,6 +3462,7 @@ class BasicVideoPlayer:
             try:
                 d = dict(payload or {})
                 self._live_intensity_timing_snapshot = d
+                self._refresh_interference_timing()
                 rf = d.get("resulting_fps") or d.get("fps")
                 if rf is not None and float(rf) > 0.0:
                     self._live_intensity_fps = float(rf)
@@ -3559,6 +3591,7 @@ class BasicVideoPlayer:
             self._live_intensity_after_id = None
         self._live_intensity_running = False
         self._intensity_tuner.reset()
+        self._refresh_interference_timing()
         self._intensity_tuning_status_var.set("Analyser stopped; record a new reference after restart")
         ctl = self._live_intensity_controller
         if ctl is not None:
@@ -4225,6 +4258,8 @@ class BasicVideoPlayer:
             with self._live_intensity_lock:
                 xy = [(p[2], p[3]) for p in self._live_intensity_buffer if np.isfinite(p[2:4]).all()]
             self._live_show_xy_series(xy)
+            if self._interference_timing_visible_var.get():
+                self._refresh_interference_timing()
             self._update_intensity_tuning()
             self._live_render_intensity_plot(force=False)
         self._live_intensity_after_id = self.root.after(5, self._live_intensity_tick)

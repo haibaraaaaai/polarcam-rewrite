@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2026-10-21 Exposure and drive timing readout
+
+- Added a collapsible **Exposure / drive timing** readout in the high-speed ROI
+  analyser. It compares actual camera exposure with a manually entered generator
+  frequency and shows the one-cycle target and mismatch. It does not control
+  hardware or infer cancellation, and withholds calculations for a stale/stopped
+  stream or missing exposure readback.
+- Documented a frequency-first lab procedure and the distinction between drive
+  frequency, mechanical resonance and amplitude. Full-cycle and half-cycle phase
+  integration have synthetic checks; lab validation is still required.
+- Validation: six timing/phase-integration tests, four existing interference
+  metric checks, camera-free startup and three focused analyser lifecycle tests
+  passed. GUI checks were run in separate processes on this Mac.
+
 ## 2026-10-12 Live-preview lag mitigation
 
 - Investigated lag after frame stacks and a background capture. Compared with

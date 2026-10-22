@@ -48,13 +48,11 @@ from polarcam.live import recording_diagnostics
 from polarcam.optics import camera_theta_models, theta_from_radius
 from polarcam.live.acquisition_helpers import (preview_u8, capture_path, filename_label, brightness_source, moving_clipping_source, spot_brightness, BRIGHTNESS_EDGES)
 from polarcam.live.background_profiles import read_background_profile, save_active_background
+from polarcam.live.camera_process import CameraProcessController, dispatch_camera_events
 
 
 def _dispatch_camera_events() -> None:
-    from PySide6.QtCore import QCoreApplication, QEvent
-
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.MetaCall)
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    dispatch_camera_events()
 
 
 def _capture_error_message(output: str) -> str:
@@ -1558,6 +1556,7 @@ class BasicVideoPlayer:
         self._live_hist_last_update_ts = 0.0
         self._live_left_frame = None
         self._live_intensity_running = False
+        self._strobe_test = None
         self._live_intensity_controller = None
         self._live_intensity_app = None
         self._live_intensity_after_id = None
@@ -2043,6 +2042,7 @@ class BasicVideoPlayer:
         self._live_analyser_apply_btn.pack(side=tk.LEFT)
         ttk.Label(analyser, text="Used on Start; Apply updates a running analyser.", wraplength=310).pack(anchor="w")
         ttk.Label(analyser, textvariable=self._live_analyser_timing_var).pack(anchor="w")
+        ttk.Button(analyser, text="Stroboscopic interference test…", command=self._open_stroboscopic_test).pack(anchor="w", pady=4)
         frequency, self._interference_timing_visible_var = self._live_details(
             analyser, "Exposure / drive timing", self._refresh_interference_timing)
         frequency_entry = ttk.Frame(frequency)
@@ -3416,19 +3416,12 @@ class BasicVideoPlayer:
         gain_digital = float(cfg["gain_digital"])
         roi_req = self._roi_from_target_center(center=center, roi_raw=roi_raw)
 
-        try:
-            from PySide6.QtWidgets import QApplication
-            from Controlling.controller.controller import Controller
-        except Exception as e:
-            messagebox.showerror("Live intensity", f"Could not start camera controller: {e}")
-            return
-
         resume_live_on_error = self._live_running
         if self._live_running:
             self._stop_live_feed()
 
-        self._live_intensity_app = QApplication.instance() or QApplication([])
-        self._live_intensity_controller = Controller()
+        self._live_intensity_controller = CameraProcessController()
+        self._live_intensity_app = self._live_intensity_controller
         self._live_intensity_buffer = deque()
         self._live_intensity_preview_queue = queue.Queue(maxsize=1)
         self._live_intensity_frame_i = 0
@@ -3515,6 +3508,7 @@ class BasicVideoPlayer:
             ctl.cam.gains.connect(_on_gains)
             ctl.cam.error.connect(_on_error)
             ctl.cam.frame_timed.connect(self._live_intensity_on_frame)
+            ctl.cam.frame_packet.connect(self._live_strobe_on_frame)
             ctl.open()
             if self._live_intensity_error:
                 raise RuntimeError(self._live_intensity_error)
@@ -3582,6 +3576,9 @@ class BasicVideoPlayer:
         self._start_live_feed(preserve_zoom=True)
 
     def _stop_live_intensity_analysis(self) -> None:
+        if self._strobe_test is not None:
+            reason = self._live_intensity_error or "ROI analyser stopped"
+            self._strobe_test.finish(reason)
         self._finish_intensity_diagnostic("analyser_stopped")
         if self._live_intensity_after_id is not None:
             try:
@@ -3597,6 +3594,7 @@ class BasicVideoPlayer:
         if ctl is not None:
             try:
                 ctl.cam.frame_timed.disconnect(self._live_intensity_on_frame)
+                ctl.cam.frame_packet.disconnect(self._live_strobe_on_frame)
             except Exception:
                 pass
             try:
@@ -4025,6 +4023,25 @@ class BasicVideoPlayer:
         except Exception as exc:
             self._show_error("Save tuning trials", str(exc))
 
+    def _open_stroboscopic_test(self) -> None:
+        if self._strobe_test is None:
+            from polarcam.live.stroboscopic_window import StroboscopicWindow
+            self._strobe_test = StroboscopicWindow(self)
+        self._strobe_test.show()
+
+    def _live_strobe_on_frame(self, frame, packet) -> None:
+        test = self._strobe_test
+        if test is None or not test.active or not self._live_intensity_running:
+            return
+        meta = self._live_intensity_roi_meta or {}
+        x0, y0, width = self._live_intensity_bounds(frame.shape)
+        origin = (int(meta.get("x", 0)) + x0, int(meta.get("y", 0)) + y0)
+        context = {"timing": self._live_intensity_timing_snapshot,
+                   "gains": self._live_intensity_gains_snapshot,
+                   "roi": self._live_intensity_roi_snapshot,
+                   "analysis_roi": dict(meta)}
+        test.observe(frame[y0:y0 + width, x0:x0 + width], packet, origin, context)
+
     def _intensity_diagnostic_settings(self) -> dict:
         return json.loads(json.dumps({
             "timing_readback": self._live_intensity_timing_snapshot,
@@ -4242,6 +4259,13 @@ class BasicVideoPlayer:
                 _dispatch_camera_events()
         except Exception:
             pass
+        if self._live_intensity_error:
+            status = f"Analyser stopped: {self._live_intensity_error}"
+            self._stop_live_intensity_analysis()
+            self._live_intensity_status_var.set(status)
+            self._live_status_var.set(status)
+            print(status, file=sys.stderr)
+            return
         if not self._live_intensity_running:
             return
         preview = None
@@ -4440,13 +4464,6 @@ class BasicVideoPlayer:
             return
         if self._live_running or self._live_intensity_running:
             return
-        try:
-            from PySide6.QtWidgets import QApplication
-            from Controlling.controller.controller import Controller
-        except Exception as e:
-            messagebox.showerror("Live feed", f"Could not start live feed: {e}")
-            return
-
         exp_ms = self._parse_float(self._live_exp_ms_var.get())
         gain = self._parse_float(self._live_gain_var.get())
         if exp_ms is None or exp_ms <= 0.0:
@@ -4458,7 +4475,7 @@ class BasicVideoPlayer:
         self._reset_live_tracking(keep_shift=False)
         if not preserve_zoom:
             self._sync_live_zoom_center_to_selected_spot(reset_xy=True)
-        self._live_app = QApplication.instance() or QApplication([])
+        self._live_app = None
         self._live_queue = queue.Queue(maxsize=2)
         self._live_camera_error = None
         self._live_connections = []
@@ -4475,7 +4492,8 @@ class BasicVideoPlayer:
             except Exception:
                 pass
         try:
-            self._live_controller = Controller()
+            self._live_controller = CameraProcessController()
+            self._live_app = self._live_controller
             error_signal, error_callback = self._live_controller.cam.error, self._live_on_error
             error_signal.connect(error_callback)
             self._live_connections.append((error_signal, error_callback))
@@ -5433,7 +5451,8 @@ class BasicVideoPlayer:
         if self._spotrec_running or self._spotrec_proc is not None or self._live_capture_running:
             messagebox.showinfo("ROI", "Finish the current recording before changing ROI/settings.")
             return
-        if self._intensity_diagnostic.active or self._intensity_tuner.active is not None:
+        if (self._intensity_diagnostic.active or self._intensity_tuner.active is not None
+                or (self._strobe_test is not None and self._strobe_test.active)):
             messagebox.showinfo("ROI", "Finish the diagnostic/tuning trial before changing ROI/settings.")
             return
         try:
@@ -8547,6 +8566,10 @@ class BasicVideoPlayer:
         self._stop_live_feed()
         self._stop_spotrec()
         self._stop_spotrec_preview_loop()
+        if getattr(self, "_strobe_test", None) is not None and self._strobe_test.unsaved:
+            self._strobe_test.show()
+            self._show_error("Unsaved stroboscopic test", "Data are still in memory. Use Save / retry in the test window before closing.")
+            return
         if not getattr(self, "_intensity_diagnostic_saved", True):
             self._show_error("Unsaved diagnostic", "The diagnostic is still in memory. Resolve the save error and use Retry save in Interference tuning before closing.")
             return

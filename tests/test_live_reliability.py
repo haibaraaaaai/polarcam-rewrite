@@ -32,112 +32,14 @@ with patch.object(sys, "path", [str(LIVE_DIR), *sys.path]):
 
 
 class CameraEventDispatchTests(unittest.TestCase):
-    def test_dispatch_delivers_only_queued_calls_and_deferred_deletes(self):
-        from PySide6.QtCore import QCoreApplication, QEvent
+    def test_dispatch_uses_process_transport_without_pumping_qt(self):
+        from PySide6.QtCore import QCoreApplication
 
-        with patch.object(QCoreApplication, "sendPostedEvents") as send:
-            with patch.object(QCoreApplication, "processEvents", side_effect=AssertionError("Native event pump used")):
-                live_gui._dispatch_camera_events()
-        self.assertEqual(send.call_count, 2)
-        self.assertEqual(send.call_args_list[0].args, (None, QEvent.Type.MetaCall))
-        self.assertEqual(send.call_args_list[1].args, (None, QEvent.Type.DeferredDelete))
-
-    def test_tk_and_real_qt_worker_delivery_in_isolated_process(self):
-        if sys.platform != "win32" and not os.environ.get("DISPLAY"):
-            self.skipTest("Tk display unavailable")
-        script = textwrap.dedent('''
-            import sys
-            import threading
-            import tkinter as tk
-            from pathlib import Path
-            import numpy as np
-            from PySide6.QtCore import QObject, QThread, Signal, Slot, Qt, QCoreApplication, QEvent
-            from PySide6.QtWidgets import QApplication
-            sys.path.insert(0, sys.argv[1])
-            from Spinners_gui_live import _dispatch_camera_events
-            from backend.ids_backend import IDSCamera
-
-            root = tk.Tk()
-            root.withdraw()
-            application = QApplication.instance() or QApplication([])
-            main_thread = threading.get_ident()
-            camera = IDSCamera()
-            delivered = []
-            heartbeat = []
-            deleted = []
-            failures = []
-            root.report_callback_exception = lambda *error: failures.append(error)
-            status = tk.StringVar(root)
-
-            class Producer(QObject):
-                frame = Signal(object, float)
-                finished = Signal()
-
-                @Slot()
-                def run(self):
-                    for index in range(1000):
-                        self.frame.emit(np.full((14, 256), index, dtype=np.uint16), index / 1000)
-                    self.finished.emit()
-
-            def receive(frame, stamp):
-                assert threading.get_ident() == main_thread
-                assert frame[0, 0] == len(delivered)
-                assert stamp == len(delivered) / 1000
-                delivered.append(stamp)
-                status.set(str(len(delivered)))
-
-            class UnrelatedEvent(QObject):
-                seen = False
-
-                def event(self, event):
-                    if event.type() == QEvent.Type.User:
-                        self.seen = True
-                        return True
-                    return super().event(event)
-
-            sink = UnrelatedEvent()
-            QCoreApplication.postEvent(sink, QEvent(QEvent.Type.User))
-            disposable = QObject()
-            disposable.destroyed.connect(lambda: deleted.append(True))
-            disposable.deleteLater()
-            camera.frame_timed.connect(receive)
-            producer = Producer()
-            thread = QThread()
-            producer.moveToThread(thread)
-            producer.frame.connect(camera._publish_frame, Qt.ConnectionType.QueuedConnection)
-            producer.finished.connect(producer.deleteLater)
-            producer.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
-            thread.started.connect(producer.run)
-
-            def pump():
-                _dispatch_camera_events()
-                heartbeat.append(True)
-                if len(delivered) == 1000 and len(heartbeat) >= 3:
-                    root.quit()
-                else:
-                    root.after(1, pump)
-
-            thread.start()
-            root.after(0, pump)
-            root.after(5000, root.quit)
-            try:
-                root.mainloop()
-                assert len(delivered) == 1000, len(delivered)
-                assert status.get() == "1000"
-                assert deleted and not sink.seen
-                assert not failures, failures
-                print("Delivered 1000 queued camera frames under Tk; deferred cleanup passed", flush=True)
-            finally:
-                thread.quit()
-                assert thread.wait(5000)
-                root.destroy()
-        ''')
-        result = subprocess.run(
-            [sys.executable, "-X", "faulthandler", "-c", script, str(LIVE_DIR)],
-            capture_output=True, text=True, env=cli._tk_environment(), timeout=15,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Delivered 1000", result.stdout)
+        with patch.object(live_gui, "dispatch_camera_events") as dispatch:
+            with patch.object(QCoreApplication, "sendPostedEvents", side_effect=AssertionError("Qt pump in Tk")):
+                with patch.object(QCoreApplication, "processEvents", side_effect=AssertionError("Qt pump in Tk")):
+                    live_gui._dispatch_camera_events()
+        dispatch.assert_called_once()
 
 
 class GuiStartupTests(unittest.TestCase):
@@ -155,7 +57,7 @@ class GuiStartupTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as directory:
                 with contextlib.chdir(directory):
-                    with patch.object(fetch_frames.Controller, "open", side_effect=AssertionError("Startup opened the camera")):
+                    with patch.object(live_gui.CameraProcessController, "open", side_effect=AssertionError("Startup opened the camera")):
                         with patch.object(live_gui.messagebox, "showerror", side_effect=AssertionError("Unexpected startup error dialog")):
                             player = live_gui.BasicVideoPlayer(root)
                             root.update_idletasks()
@@ -576,8 +478,7 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.events = []
         self.qt_app = SimpleNamespace(processEvents=lambda: None)
         self.enterContext(patch.object(live_gui, "_dispatch_camera_events", side_effect=lambda: self.qt_app.processEvents()))
-        self.enterContext(patch("PySide6.QtWidgets.QApplication", SimpleNamespace(instance=lambda: self.qt_app)))
-        self.enterContext(patch(f"{fetch_frames.Controller.__module__}.Controller", side_effect=self.make_controller))
+        self.enterContext(patch.object(live_gui, "CameraProcessController", side_effect=self.make_controller))
         self.enterContext(patch.object(fetch_frames.Controller, "open", side_effect=AssertionError("Real camera access")))
         self.errors = self.enterContext(patch.object(live_gui.messagebox, "showerror"))
         try:
@@ -603,7 +504,7 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.root.destroy()
 
     def make_controller(self):
-        camera = SimpleNamespace(**{name: SignalStub() for name in ("frame", "frame_timed", "roi", "timing", "gains", "error")})
+        camera = SimpleNamespace(**{name: SignalStub() for name in ("frame", "frame_timed", "frame_packet", "roi", "timing", "gains", "error")})
         controller = Mock(cam=camera)
         index = len(self.controllers)
         for method in ("open", "start", "stop", "close"):
@@ -626,6 +527,68 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.assertFalse(self.player._live_running)
         self.assertTrue(self.player._live_mag_enabled_var.get())
         return self.controllers[-1]
+
+    def test_strobe_uses_camera_readbacks_saves_pixels_and_closes_without_losing_data(self):
+        player = self.player
+        player._open_stroboscopic_test()
+        test = player._strobe_test
+        test.window.withdraw()
+        test.prepare()
+        controller = self.controllers[-1]
+        self.assertEqual(player._live_capture_exp_ms_var.get(), "0.02")
+        self.assertEqual(player._live_intensity_timing_snapshot["resulting_fps"], 800.)
+        frame = np.full((64, 64), 650, dtype=np.uint16)
+        controller.cam.frame_timed.emit(frame, live_gui.time.perf_counter())
+        test.duration.set("0.05")
+        path = Path.cwd() / "strobe.npz"
+        with patch("polarcam.live.stroboscopic_window.filedialog.asksaveasfilename", return_value=str(path)):
+            test.record()
+        self.assertTrue(test.active)
+        for i in range(50):
+            packet = {"timestamp_ns": 10**18 + i * 1250000, "frame_id": i,
+                      "received_at": test._started + .001 + i / 800, "incomplete": False}
+            controller.cam.frame_packet.emit(frame, packet)
+        test.finish("Requested duration reached")
+        self.assertTrue(path.exists())
+        self.assertFalse(test.unsaved)
+        with np.load(path, allow_pickle=False) as saved:
+            self.assertEqual(saved["raw_roi"].shape[0], 40)
+            self.assertTrue(np.all(saved["raw_roi"] == 650))
+            metadata = json.loads(str(saved["metadata_json"]))
+            self.assertEqual(metadata["capture_context"]["timing"]["resulting_fps"], 800.)
+            self.assertEqual(metadata["settings"]["fps_request"], 810.)
+        self.assertIn("800.00 fps", test.details.get())
+        test.close()
+        self.assertEqual(test.window.state(), "withdrawn")
+        player._stop_live_intensity_analysis()
+        self.assertEqual(controller.cam.frame_packet.callbacks, [])
+        with patch("polarcam.live.stroboscopic_window.filedialog.askopenfilename", return_value=str(path)):
+            test.load()
+        self.assertIsNone(test.recording)
+        self.assertEqual(test.arrays["raw_roi"].shape[0], 40)
+        self.assertIn("800.00 fps", test.details.get())
+
+    def test_strobe_failure_keeps_recording_and_blocks_app_close_until_saved(self):
+        from polarcam.live.stroboscopic import StrobeRecording
+        self.start_analyser()
+        self.player._open_stroboscopic_test()
+        test = self.player._strobe_test
+        test.window.withdraw()
+        test.recording = StrobeRecording({}, .2)
+        test.recording.add(np.ones((4, 4), dtype=np.uint16),
+                           {"received_at": 0., "timestamp_ns": 1, "frame_id": 1}, (0, 0), {})
+        test._pending_save = True
+        test.path = Path.cwd() / "missing-directory" / "test.npz"
+        self.player._stop_live_intensity_analysis()
+        self.assertTrue(test.unsaved)
+        self.assertFalse(test.active)
+        self.assertIn("kept in memory", test.status.get())
+        self.player.on_close()
+        self.assertTrue(self.root.winfo_exists())
+        self.assertTrue(test.unsaved)
+        test.path = Path.cwd() / "recovered.npz"
+        test._save()
+        self.assertFalse(test.unsaved)
 
     def test_frequency_readout_uses_hardware_exposure_and_rejects_stale_stream(self):
         controller = self.start_analyser()
@@ -1094,6 +1057,19 @@ class IntensityLifecycleTests(unittest.TestCase):
         self.assertEqual(live.cam.error.callbacks, [])
         live.close.assert_called_once()
 
+    def test_analyser_camera_error_releases_camera_and_keeps_error_visible(self):
+        ctl = self.start_analyser()
+        ctl.cam.error.emit("Camera process ended unexpectedly (exit 23)")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.player._live_intensity_tick()
+        self.assertFalse(self.player._live_intensity_running)
+        self.assertIsNone(self.player._live_intensity_controller)
+        self.assertIn("exit 23", self.player._live_intensity_status_var.get())
+        self.assertNotIn("One-cycle target:", self.player._interference_timing_var.get())
+        ctl.close.assert_called_once()
+        self.start_analyser()
+        self.assertIsNone(self.player._live_intensity_error)
+
     def test_failed_live_open_preserves_error_without_pyside_disconnect_warning(self):
         from PySide6.QtCore import QObject, Signal
 
@@ -1111,7 +1087,7 @@ class IntensityLifecycleTests(unittest.TestCase):
                 else:
                     controller.open.side_effect = RuntimeError(reason)
                 terminal = io.StringIO()
-                with patch(f"{fetch_frames.Controller.__module__}.Controller", return_value=controller):
+                with patch.object(live_gui, "CameraProcessController", return_value=controller):
                     with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stderr(terminal):
                         warnings.simplefilter("always", RuntimeWarning)
                         self.player._start_live_feed()
@@ -1135,7 +1111,7 @@ class IntensityLifecycleTests(unittest.TestCase):
         controller = self.make_controller()
         controller.cam.frame.connect = Mock(side_effect=RuntimeError("frame connection failed"))
         controller.cam.frame.disconnect = Mock(wraps=controller.cam.frame.disconnect)
-        with patch(f"{fetch_frames.Controller.__module__}.Controller", return_value=controller):
+        with patch.object(live_gui, "CameraProcessController", return_value=controller):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.player._start_live_feed()
         controller.cam.frame.disconnect.assert_not_called()
@@ -1308,7 +1284,7 @@ class IntensityLifecycleTests(unittest.TestCase):
         failed = self.make_controller()
         replacement = self.make_controller()
         failed.set_roi.side_effect = RuntimeError("ROI rejected")
-        with patch(f"{fetch_frames.Controller.__module__}.Controller", side_effect=[failed, replacement]):
+        with patch.object(live_gui, "CameraProcessController", side_effect=[failed, replacement]):
             self.player._live_intensity_start_btn.invoke()
         failed.stop.assert_called_once()
         failed.close.assert_called_once()

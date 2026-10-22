@@ -42,6 +42,19 @@ BUFFER_MAX_COUNT = 128                   # cap by count
 BUFFER_MAX_BYTES = 512 * 1024 * 1024     # cap by bytes (~512 MiB)
 
 
+def buffer_metadata(buf, received_at: float) -> dict:
+    """Copy SDK metadata before returning the buffer. Never substitute host time."""
+    result = {"received_at": float(received_at), "timestamp_source": "IDS Buffer.Timestamp_ns"}
+    for key, method in (("timestamp_ns", "Timestamp_ns"), ("frame_id", "FrameID"),
+                        ("incomplete", "IsIncomplete")):
+        try:
+            value = getattr(buf, method)()
+            result[key] = bool(value) if key == "incomplete" else int(value)
+        except Exception:
+            result[key] = None
+    return result
+
+
 # ==================================================================
 # Worker that owns the IDS datastream + node map. Lives in QThread.
 # ==================================================================
@@ -52,6 +65,7 @@ class _StreamWorker(QObject):
     closed = Signal()
     frame = Signal(object)   # numpy array (H,W) uint16 0..4095
     frame_timed = Signal(object, float)
+    frame_packet = Signal(object, object)
     error = Signal(str)
     roi = Signal(dict)       # {Width, Height, OffsetX, OffsetY}
     timing = Signal(dict)    # {fps, resulting_fps, exposure_us, ...}
@@ -66,6 +80,7 @@ class _StreamWorker(QObject):
         self._ds = datastream
         self._announced: List[object] = []
         self._run = Event()
+        self._closing = Event()
         self._closed = False
         self._desat_busy = False
 
@@ -817,7 +832,7 @@ class _StreamWorker(QObject):
     # ---------- public slots (run in worker thread) ----------
     @Slot()
     def start(self) -> None:
-        if self._closed or self._run.is_set():
+        if self._closed or self._closing.is_set() or self._run.is_set():
             return
         try:
             log.debug("worker: start requested")
@@ -835,7 +850,7 @@ class _StreamWorker(QObject):
             self.started.emit()
             log.info("worker: started acquisition")
 
-            while self._run.is_set():
+            while self._run.is_set() and not self._closing.is_set():
                 # auto-desaturate request
                 with self._desat_lock:
                     p = self._pending_desat
@@ -892,6 +907,7 @@ class _StreamWorker(QObject):
                         arr = flat.reshape(h, w).copy()
 
                     # Standardize to uint16, scale 8→12bit if needed
+                    saturation_level = 4080 if arr.dtype == np.uint8 else 4095
                     if arr.dtype == np.uint8:
                         arr = (arr.astype(np.uint16) << 4)
                     elif arr.dtype != np.uint16:
@@ -899,6 +915,9 @@ class _StreamWorker(QObject):
 
                     self.frame.emit(arr)  # 0..4095 expected
                     self.frame_timed.emit(arr, received_at)
+                    metadata = buffer_metadata(buf, received_at)
+                    metadata["saturation_level"] = saturation_level
+                    self.frame_packet.emit(arr, metadata)
                 except Exception as e:
                     self.error.emit(f"Convert failed: {e}")
                 finally:
@@ -932,6 +951,13 @@ class _StreamWorker(QObject):
     @Slot()
     def set_stop_flag(self) -> None:
         log.debug("worker: set_stop_flag")
+        self._run.clear()
+
+    @Slot()
+    def prepare_close(self) -> None:
+        # May be called from the facade: flags only, no SDK calls. A pending
+        # start must not begin acquisition after close has already been requested.
+        self._closing.set()
         self._run.clear()
 
     @Slot()
@@ -1265,7 +1291,7 @@ class IDSCamera(ICamera):
             self._worker.stopped.connect(self._on_stopped, Qt.QueuedConnection)
             self._worker.closed.connect(self.closed, Qt.QueuedConnection)
 
-            self._worker.frame_timed.connect(self._publish_frame, Qt.QueuedConnection)
+            self._worker.frame_packet.connect(self._publish_packet, Qt.QueuedConnection)
             self._worker.error.connect(self.error, Qt.QueuedConnection)
             self._worker.roi.connect(self.roi, Qt.QueuedConnection)
             self._worker.timing.connect(self.timing, Qt.QueuedConnection)
@@ -1305,6 +1331,11 @@ class IDSCamera(ICamera):
         self.frame.emit(frame)
         self.frame_timed.emit(frame, received_at)
 
+    @Slot(object, object)
+    def _publish_packet(self, frame: object, metadata: dict) -> None:
+        self._publish_frame(frame, metadata["received_at"])
+        self.frame_packet.emit(frame, metadata)
+
     @Slot()
     def start(self) -> None:
         log.info("[UI] start(); acquiring=%s", self._st.acquiring)
@@ -1331,11 +1362,10 @@ class IDSCamera(ICamera):
     def close(self) -> None:
         if not self._st.open:
             return
-        # Stop first if still acquiring
-        if self._st.acquiring and self._worker:
-            QMetaObject.invokeMethod(self._worker, "set_stop_flag", Qt.QueuedConnection)
-            QMetaObject.invokeMethod(self._worker, "request_stop", Qt.QueuedConnection)
         if self._worker:
+            # start() runs a blocking acquisition loop in the worker. A queued
+            # stop cannot interrupt it, and _st.acquiring can lag the worker.
+            QMetaObject.invokeMethod(self._worker, "prepare_close", Qt.DirectConnection)
             QMetaObject.invokeMethod(self._worker, "close", Qt.BlockingQueuedConnection)
         self._cleanup_all()
 

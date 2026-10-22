@@ -18,6 +18,7 @@ class ICamera(QObject):
     closed = Signal()
     frame = Signal(object)  # numpy ndarray (H, W) uint16
     frame_timed = Signal(object, float)
+    frame_packet = Signal(object, object)  # pixels + device timestamp / frame ID
     error = Signal(str)
 
     # State snapshots

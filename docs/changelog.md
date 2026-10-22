@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2026-10-22 Short-exposure stroboscopic interference test
+
+- Added a separate window under Live view → High-speed ROI analyser. It applies
+  short exposures and detuned FPS, records the selected raw ROI, and plots the
+  full intensity trace alongside one short block folded by manual drive frequency.
+- Preserved legacy receipt-time signals while adding camera timestamp, frame-ID
+  and integrity metadata to the process bridge. Missing or invalid camera times
+  disable phase folding rather than silently using GUI arrival times.
+- Saved NPZ files retain raw pixels, acquisition settings and quality flags.
+  The window reports exposure blur, frequency-error drift, phase coverage and
+  frame-ID discontinuities. Saturated/incomplete frames are retained but excluded
+  from the folded curve. Save failures preserve data for retry; settings changes
+  and analyser shutdown finalize the recording.
+- Camera-free checks cover waveform recovery, aliasing, invalid timestamps,
+  saturation, settings changes, save/load integrity, process metadata transport
+  and GUI recording/save-failure handling. Lab-camera validation is still needed;
+  this version does not fit stage amplitude or infer a unique motion waveform.
+
+## 2026-10-21 Isolate live camera acquisition from Tk
+
+- Investigated both native `PyEval_RestoreThread` crashes in `log.md`: gain
+  setup and acquisition startup failed while Tk was running. The merge changed
+  the quickstart notebook; the preceding timing-readout change did not alter the
+  camera backend. The same fatal error predates both changes.
+- Live view and the ROI analyser now run Qt/IDS in a separate Python process.
+  Tk receives native frames, worker receipt timestamps and hardware readbacks
+  through a bounded queue. Overflow stops analysis explicitly; it does not
+  silently discard analyser samples. Saved acquisitions keep their existing path.
+- Camera-process failures retain a log under `%TEMP%/polarcam-camera/`, stop the
+  affected view/analyser and allow another start. Closing also stops the worker
+  directly, including when the acquisition-state callback has not arrived yet.
+- Camera-free tests cover ordered frame/timestamp delivery to Tk, readbacks,
+  child crashes during gains/start, restart, overflow and blocked shutdown.
+  This removes the mixed Tk/Qt event-pump path; it does not establish which
+  native library caused the original crash. Lab-camera validation is pending.
+
 ## 2026-10-21 Exposure and drive timing readout
 
 - Added a collapsible **Exposure / drive timing** readout in the high-speed ROI

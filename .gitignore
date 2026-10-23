@@ -29,10 +29,8 @@ theta_r_curve_parameters/
 #temp for testing
 gradient_rods.avi
 
-# Data stay local; retain only the layout, catalogue and detector placeholders.
+# Data stay local; retain only detector directory placeholders.
 /data/**
-!/data/README.md
-!/data/catalog.json
 !/data/hinges/
 !/data/bfm/
 !/data/hinges/polarcam/
@@ -66,6 +64,51 @@ gradient_rods.avi
 !/analysis/**/original_scripts/Framestack_theta_survey.ipynb
 !/analysis/**/original_scripts/Unit_sphere_viewer.ipynb
 # Report builders are local narrative snapshots, not the maintained analysis pipeline.
+
+
+# AI work: keep source and navigation, not generated/private results.
+/codex/work/**
+!/codex/work/**/
+!/codex/work/**/*.py
+!/codex/work/**/*.ipynb
+!/codex/work/**/*.mplstyle
+!/codex/work/**/requirements.txt
+!/codex/work/README.md
+/codex/work/**/__pycache__/
+/codex/work/**/.ipynb_checkpoints/
+/codex/work/**/runtime/
+/codex/work/**/source_review/
+/codex/work/**/executed_notebooks/
+/codex/work/**/make_report.py
+/codex/work/**/make_review.py
+/codex/work/**/make_readout.py
+/codex/work/**/check_delivery.py
+/codex/work/**/original_scripts/*
+!/codex/work/**/original_scripts/hinge_analysis.py
+!/codex/work/**/original_scripts/Framestack_theta_survey.ipynb
+!/codex/work/**/original_scripts/Unit_sphere_viewer.ipynb
+
+/codex/archive/**
+!/codex/archive/**/
+!/codex/archive/**/*.py
+!/codex/archive/**/*.ipynb
+!/codex/archive/**/*.mplstyle
+!/codex/archive/**/requirements.txt
+!/codex/archive/README.md
+/codex/archive/**/__pycache__/
+/codex/archive/**/.ipynb_checkpoints/
+/codex/archive/**/runtime/
+/codex/archive/**/source_review/
+/codex/archive/**/executed_notebooks/
+/codex/archive/**/make_report.py
+/codex/archive/**/make_review.py
+/codex/archive/**/make_readout.py
+/codex/archive/**/check_delivery.py
+/codex/archive/**/original_scripts/*
+!/codex/archive/**/original_scripts/hinge_analysis.py
+!/codex/archive/**/original_scripts/Framestack_theta_survey.ipynb
+!/codex/archive/**/original_scripts/Unit_sphere_viewer.ipynb
+
 
 # Acquisition products accidentally written outside data/.
 *.npy

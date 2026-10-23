@@ -1,0 +1,29 @@
+{
+  "date": "2026-10-23",
+  "paths": {
+    "Framestack_quickstart.ipynb": "analysis/framestack_analysis/Framestack_quickstart.ipynb",
+    "docs/gui_controls.md": "docs/guides/gui_controls.md",
+    "docs/angle_reconstruction.md": "codex/notes/angle_reconstruction.md",
+    "docs/interference.md": "codex/notes/history/interference_investigation.md",
+    "docs/changelog.md": "codex/notes/history/changelog.md",
+    "docs/stationary_workflow_reference.md": "codex/parked/stationary_rods/README.md",
+    "scripts/recover_orientation.py": "codex/parked/orientation_recovery/recover_orientation.py",
+    "tests/test_orientation_script.py": "codex/parked/orientation_recovery/test_orientation_script.py",
+    "scripts/simulate_intensity_orientation.py": "analysis/examples/simulate_intensity_orientation.py",
+    "analysis/analysis_2026-10-06_firstpass": "codex/archive/analysis_2026-10-06_firstpass",
+    "analysis/analysis_2026-10-07_bg_theta_gallery": "codex/archive/analysis_2026-10-07_bg_theta_gallery",
+    "analysis/analysis_2026-10-07_october_consistency": "codex/archive/analysis_2026-10-07_october_consistency",
+    "analysis/analysis_2026-10-07_september_oscillation": "codex/archive/analysis_2026-10-07_september_oscillation",
+    "analysis/analysis_2026-10-10_friday": "codex/archive/analysis_2026-10-10_friday",
+    "analysis/analysis_2026-10-13_measurement_review": "codex/archive/analysis_2026-10-13_measurement_review",
+    "analysis/paper_analysis_20261008": "codex/archive/paper_analysis_20261008",
+    "analysis/hugh_figure3": "codex/archive/hugh_figure3",
+    "analysis/archive": "codex/archive",
+    "analysis/apd_recording_analysis": "codex/work/apd_recording_analysis",
+    "analysis/signal_processing_guide": "codex/work/signal_processing_guide",
+    "tests": "codex/tests",
+    "docs/development": "codex/notes",
+    "parked": "codex/parked"
+  },
+  "note": "Organised by intended use: analysis/ holds reusable tools; codex/ holds AI work and maintenance. Scientific outputs were not regenerated."
+}

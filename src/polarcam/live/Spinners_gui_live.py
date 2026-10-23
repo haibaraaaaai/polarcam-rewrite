@@ -1520,7 +1520,7 @@ class BasicVideoPlayer:
         self._fetch_busy = False
         self._fetch_sync_lock = False
         self._camera_exp_ms_var = tk.StringVar(value="1.2")
-        self._camera_gain_var = tk.StringVar(value="20")
+        self._camera_gain_var = tk.StringVar(value="1")
         self._fetch_exp_ms_var = self._camera_exp_ms_var
         self._fetch_gain_analog_var = self._camera_gain_var
         self._fetch_fps_var = tk.StringVar(value="78")
@@ -1556,7 +1556,6 @@ class BasicVideoPlayer:
         self._live_hist_last_update_ts = 0.0
         self._live_left_frame = None
         self._live_intensity_running = False
-        self._strobe_test = None
         self._live_intensity_controller = None
         self._live_intensity_app = None
         self._live_intensity_after_id = None
@@ -1694,8 +1693,8 @@ class BasicVideoPlayer:
         self._live_capture_background_subtract_var = self._save_background_subtract_var
         self._live_background_capture_btn = None
         self._live_background_select_btn = None
-        self._live_display_stretch_var = tk.BooleanVar(value=False)
-        self._live_display_stretch_enabled = False
+        self._live_display_stretch_var = tk.BooleanVar(value=True)
+        self._live_display_stretch_enabled = True
         self._live_display_stretch_lo_var = tk.IntVar(value=0)
         self._live_display_stretch_hi_var = tk.IntVar(value=255)
         self._live_display_stretch_lo_scale = None
@@ -2042,7 +2041,6 @@ class BasicVideoPlayer:
         self._live_analyser_apply_btn.pack(side=tk.LEFT)
         ttk.Label(analyser, text="Used on Start; Apply updates a running analyser.", wraplength=310).pack(anchor="w")
         ttk.Label(analyser, textvariable=self._live_analyser_timing_var).pack(anchor="w")
-        ttk.Button(analyser, text="Stroboscopic interference test…", command=self._open_stroboscopic_test).pack(anchor="w", pady=4)
         frequency, self._interference_timing_visible_var = self._live_details(
             analyser, "Exposure / drive timing", self._refresh_interference_timing)
         frequency_entry = ttk.Frame(frequency)
@@ -3508,7 +3506,6 @@ class BasicVideoPlayer:
             ctl.cam.gains.connect(_on_gains)
             ctl.cam.error.connect(_on_error)
             ctl.cam.frame_timed.connect(self._live_intensity_on_frame)
-            ctl.cam.frame_packet.connect(self._live_strobe_on_frame)
             ctl.open()
             if self._live_intensity_error:
                 raise RuntimeError(self._live_intensity_error)
@@ -3576,9 +3573,6 @@ class BasicVideoPlayer:
         self._start_live_feed(preserve_zoom=True)
 
     def _stop_live_intensity_analysis(self) -> None:
-        if self._strobe_test is not None:
-            reason = self._live_intensity_error or "ROI analyser stopped"
-            self._strobe_test.finish(reason)
         self._finish_intensity_diagnostic("analyser_stopped")
         if self._live_intensity_after_id is not None:
             try:
@@ -3594,7 +3588,6 @@ class BasicVideoPlayer:
         if ctl is not None:
             try:
                 ctl.cam.frame_timed.disconnect(self._live_intensity_on_frame)
-                ctl.cam.frame_packet.disconnect(self._live_strobe_on_frame)
             except Exception:
                 pass
             try:
@@ -4022,25 +4015,6 @@ class BasicVideoPlayer:
             self._intensity_tuning_status_var.set(f"Saved {len(self._intensity_tuner.trials)} trials: {Path(path).name}")
         except Exception as exc:
             self._show_error("Save tuning trials", str(exc))
-
-    def _open_stroboscopic_test(self) -> None:
-        if self._strobe_test is None:
-            from polarcam.live.stroboscopic_window import StroboscopicWindow
-            self._strobe_test = StroboscopicWindow(self)
-        self._strobe_test.show()
-
-    def _live_strobe_on_frame(self, frame, packet) -> None:
-        test = self._strobe_test
-        if test is None or not test.active or not self._live_intensity_running:
-            return
-        meta = self._live_intensity_roi_meta or {}
-        x0, y0, width = self._live_intensity_bounds(frame.shape)
-        origin = (int(meta.get("x", 0)) + x0, int(meta.get("y", 0)) + y0)
-        context = {"timing": self._live_intensity_timing_snapshot,
-                   "gains": self._live_intensity_gains_snapshot,
-                   "roi": self._live_intensity_roi_snapshot,
-                   "analysis_roi": dict(meta)}
-        test.observe(frame[y0:y0 + width, x0:x0 + width], packet, origin, context)
 
     def _intensity_diagnostic_settings(self) -> dict:
         return json.loads(json.dumps({
@@ -5451,8 +5425,7 @@ class BasicVideoPlayer:
         if self._spotrec_running or self._spotrec_proc is not None or self._live_capture_running:
             messagebox.showinfo("ROI", "Finish the current recording before changing ROI/settings.")
             return
-        if (self._intensity_diagnostic.active or self._intensity_tuner.active is not None
-                or (self._strobe_test is not None and self._strobe_test.active)):
+        if self._intensity_diagnostic.active or self._intensity_tuner.active is not None:
             messagebox.showinfo("ROI", "Finish the diagnostic/tuning trial before changing ROI/settings.")
             return
         try:
@@ -8566,10 +8539,6 @@ class BasicVideoPlayer:
         self._stop_live_feed()
         self._stop_spotrec()
         self._stop_spotrec_preview_loop()
-        if getattr(self, "_strobe_test", None) is not None and self._strobe_test.unsaved:
-            self._strobe_test.show()
-            self._show_error("Unsaved stroboscopic test", "Data are still in memory. Use Save / retry in the test window before closing.")
-            return
         if not getattr(self, "_intensity_diagnostic_saved", True):
             self._show_error("Unsaved diagnostic", "The diagnostic is still in memory. Resolve the save error and use Retry save in Interference tuning before closing.")
             return

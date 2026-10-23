@@ -8,7 +8,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $launcher = Join-Path $repoRoot "Launch-Polarcam.cmd"
 $python = Join-Path $repoRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    throw "Project-local Python is missing. Follow README.md or Polarcam User Manual.docx before installing the shortcut."
+    throw "Project-local Python is missing. Follow README.md before installing the shortcut."
 }
 if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
     throw "Launcher is missing: $launcher"

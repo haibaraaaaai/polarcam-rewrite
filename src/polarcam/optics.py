@@ -1,4 +1,4 @@
-"""Annular dipole collection and direct angle inversion. See docs/angle_reconstruction.md.
+"""Annular dipole collection and direct angle inversion. See codex/notes/angle_reconstruction.md.
 
 Convention: I(psi) = scale * [A + B*sin(theta)^2
                              + C*sin(theta)^2*cos(2*(psi-phi))].
